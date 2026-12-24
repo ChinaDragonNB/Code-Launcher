@@ -1,0 +1,146 @@
+.subscription-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  background: var(--raised);
+}
+.subscription-window .dialog-title {
+  height: 45px;
+  padding-left: 84px;
+  color: var(--secondary);
+}
+dialog.subscription {
+  width: min(860px, 96vw);
+  height: min(580px, 94vh);
+  max-height: 94vh;
+}
+.subscription-body {
+  display: grid;
+  grid-template-columns: minmax(225px, 29%) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.subscription-sidebar {
+  border-right: 1px solid var(--line);
+  padding: 8px;
+}
+.subscription-sidebar h4 {
+  color: var(--muted);
+  margin: 0 12px 8px;
+  font-size: 12px;
+}
+.subscription-product {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--selected);
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+.subscription-product span {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+}
+.subscription-content {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  overflow: auto;
+}
+.subscription-content h1 {
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.45px;
+}
+.subscription-content form {
+  margin-top: 14px;
+  padding: 0 3px;
+}
+.subscription-content label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 22px;
+}
+.subscription-content label::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  background: white;
+  border: 5px solid var(--accent);
+  border-radius: 50%;
+}
+.subscription-content textarea {
+  height: clamp(85px, 22vh, 130px);
+  padding: 9px 11px;
+  resize: none;
+  background: transparent;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.subscription-content textarea:disabled {
+  background: var(--line);
+}
+.subscription-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 13px;
+}
+.subscription-actions button {
+  min-width: 76px;
+}
+.subscription-license {
+  margin: 7px 0 3px;
+  line-height: 1.7;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.subscription-license > div {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 15px;
+}
+.subscription-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: auto;
+  max-width: 490px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #ff565612;
+  border: 1px solid #f553535a;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.subscription-error > svg {
+  color: var(--red);
+  margin-top: 1px;
+}
+.subscription-error .tool {
+  margin: -4px -6px -4px 0;
+}
+.subscription footer {
+  height: 51px;
+  position: relative;
+}
+.subscription-user {
+  position: absolute;
+  left: 14px;
+}
+.subscription-user svg {
+  color: var(--muted);
+}
+.subscription footer .btn {
+  margin-left: auto;
+}
+.subscription footer .primary:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

@@ -1,0 +1,9 @@
+{
+  "name": "picnic-web",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "node server.cjs web 15173",
+    "mock": "node server.cjs mock 13001"
+  }
+}

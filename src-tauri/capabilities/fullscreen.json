@@ -1,0 +1,14 @@
+{
+  "identifier": "fullscreen-controls",
+  "platforms": ["macOS"],
+  "windows": ["main", "workspace-*", "help"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-is-fullscreen",
+    "core:window:allow-is-minimized",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-minimize",
+    "core:window:allow-close"
+  ]
+}

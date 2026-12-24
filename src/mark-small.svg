@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 16 16">
+  <title>Code Launcher</title>
+  <clipPath id="tile"><rect x="1" y="1" width="14" height="14" rx="3.2"/></clipPath>
+  <g id="background" clip-path="url(#tile)">
+    <rect width="16" height="16" fill="#ff3959"/>
+    <path fill="#7045ff" d="M0 0H4.5L14.5 8L4.5 16H0Z"/>
+    <path fill="#ffb914" d="M0 3L8 8L0 13Z"/>
+  </g>
+  <g id="badge">
+    <rect x="3" y="3" width="10" height="10" fill="#000"/>
+    <g fill="#fff">
+      <path d="M7.6 5.5H6.6C6.25 4.5 5 4.9 5 6S6.25 7.5 6.6 6.5H7.6C7.2 8.7 4 8.5 4 6S7.2 3.3 7.6 5.5Z"/>
+      <path d="M8.25 4H9.25V7H12V8H8.25Z"/>
+      <path d="M4 10H8.5V11H4Z"/>
+    </g>
+    <path fill="#ffb914" d="M10 4L12 5.15L10 6.3Z"/>
+  </g>
+</svg>

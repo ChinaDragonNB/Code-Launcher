@@ -1,0 +1,58 @@
+.fullscreen-controls {
+  position: fixed;
+  top: 0;
+  left: 10.5px;
+  height: 45px;
+  display: flex;
+  align-items: center;
+  z-index: 2;
+}
+.fullscreen-controls button {
+  width: 21px;
+  height: 24px;
+}
+.fullscreen-controls button:is(:hover, :active) {
+  background: transparent;
+}
+.fullscreen-controls svg {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 0.5px #0002;
+  background: #ff5f57;
+  color: #570402;
+}
+.fullscreen-controls button:nth-child(2) svg {
+  background: #ffbd2e;
+  color: #664200;
+}
+.fullscreen-controls button:nth-child(3) svg {
+  background: #28c840;
+  color: #004d10;
+}
+.fullscreen-controls path {
+  opacity: 0;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  fill: none;
+}
+.fullscreen-controls button:last-child path {
+  stroke: none;
+  fill: currentColor;
+}
+.fullscreen-controls:is(:hover, :focus-within) path {
+  opacity: 1;
+}
+.fullscreen-controls button:active svg {
+  filter: brightness(0.82);
+}
+.guide:has(.fullscreen-controls) .guide-sidebar {
+  margin-top: 45px;
+  padding-top: 0;
+}
+.guide:has(.fullscreen-controls) {
+  background:
+    linear-gradient(var(--raised), var(--raised)) top left / clamp(210px, 17em, 32vw) 45px no-repeat,
+    var(--panel);
+}

@@ -1,0 +1,108 @@
+.project-picker {
+  min-width: 0;
+  max-width: min(28vw, 320px);
+}
+.project-picker img {
+  flex: none;
+}
+.project-picker[aria-expanded='true'] {
+  background: var(--hover);
+}
+.popup.workspace-menu {
+  width: min(340px, 94vw);
+  max-height: min(660px, calc(100vh - 54px));
+  padding: 6px;
+}
+.workspace-menu .menu-heading {
+  font-size: max(12px, calc(var(--ui-size) - 1px));
+  font-weight: 650;
+  color: var(--muted);
+  padding: 3px 8px;
+}
+.workspace-menu button.menu-detail {
+  min-height: 47px;
+  height: auto;
+  gap: 9px;
+  padding: 5px 10px 5px 8px;
+  text-align: left;
+  font-size: var(--ui-size);
+  font-weight: 500;
+}
+.workspace-menu .menu-detail:is(:hover, :focus-visible) {
+  background: var(--tab);
+}
+.workspace-menu .menu-detail .muted {
+  margin-top: 1px;
+  font-size: max(12px, calc(var(--ui-size) - 1px));
+  font-weight: 400;
+}
+.workspace-menu .menu-detail .lucide-check {
+  color: var(--link);
+  stroke-width: 2.3;
+}
+.space-badge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: white;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+}
+dialog.workspace-dialog {
+  background: var(--raised);
+  width: min(448px, 94vw);
+}
+.workspace-dialog form {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  gap: 12px;
+  padding: 20px 22px;
+  overflow-wrap: anywhere;
+}
+.workspace-question {
+  fill: var(--accent);
+  color: white;
+  stroke-width: 2;
+}
+.workspace-icon {
+  color: var(--link);
+}
+.workspace-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.workspace-dialog p + p,
+.workspace-dialog p + label {
+  margin-top: 14px;
+}
+.workspace-dialog input[type='text'] {
+  margin-top: 6px;
+}
+.workspace-dialog .muted {
+  margin-top: 10px;
+  font-size: 12px;
+}
+.workspace-dialog [role='alert'] {
+  margin-top: 12px;
+}
+.workspace-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 14px;
+  margin-top: 25px;
+}
+.workspace-buttons button {
+  min-width: 80px;
+}
+.workspace-buttons button:nth-last-child(2):nth-child(2),
+.workspace-buttons button:nth-child(3) {
+  min-width: 118px;
+}
+.workspace-buttons .primary:focus-visible {
+  outline-offset: 1px;
+}

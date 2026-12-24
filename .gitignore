@@ -1,0 +1,45 @@
+# macOS and editor files
+.DS_Store
+._*
+.idea/
+*.iml
+.vscode/
+*.swp
+*~
+
+# Local settings, logs, and signing keys
+.work/
+*.log
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+*.key
+*.p8
+*.p12
+
+# Frontend dependencies, caches, and build output
+node_modules/
+dist/
+.vite/
+.vite-temp/
+*.tsbuildinfo
+coverage/
+
+# Tauri builds and releases
+/src-tauri/target/
+/src-tauri/gen/
+/packaging/.target/
+/packaging/mac/
+release/
+*.app/
+*.dmg
+
+# Sample builds and Python environments
+/samples/**/target/
+/samples/park-weather/park-weather
+*.class
+.venv/
+__pycache__/
+*.pyc

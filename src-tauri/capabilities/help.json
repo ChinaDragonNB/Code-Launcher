@@ -1,0 +1,5 @@
+{
+  "identifier": "help",
+  "windows": ["help"],
+  "permissions": ["core:window:allow-set-title"]
+}
