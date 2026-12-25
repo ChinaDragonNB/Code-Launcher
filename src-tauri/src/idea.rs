@@ -522,7 +522,7 @@ fn covered_default(parent: &Service, child: &Service) -> bool {
         && child.options.is_empty()
 }
 
-fn covers_inferred(idea: &Service, inferred: &Service) -> bool {
+pub(crate) fn covers_inferred(idea: &Service, inferred: &Service) -> bool {
     if idea.kind != inferred.kind {
         return false;
     }
@@ -543,6 +543,16 @@ fn covers_inferred(idea: &Service, inferred: &Service) -> bool {
         }
         _ => false,
     }
+}
+
+// Keep arguments, credentials and environment values out of the import preview.
+pub(crate) fn hint(s: &Service) -> Message {
+    match s.kind.as_str() {
+        "shell" => s.cwd.clone(),
+        "npm" => format!("{} run {}  ·  {}", s.tool, s.target, s.cwd),
+        _ => format!("{}  ·  {}", s.target, s.cwd),
+    }
+    .into()
 }
 
 pub(crate) fn import(scan: &mut Scan, root: &Path) {
@@ -626,18 +636,12 @@ pub(crate) fn import(scan: &mut Scan, root: &Path) {
                         .push(n.attribute("type").unwrap_or("IDEA").into());
                     continue;
                 };
-                // Keep program arguments, credentials and environment values out of the import preview.
-                let hint = match s.kind.as_str() {
-                    "shell" => s.cwd.clone(),
-                    "npm" => format!("{} run {}  ·  {}", s.tool, s.target, s.cwd),
-                    _ => format!("{}  ·  {}", s.target, s.cwd),
-                };
                 entries.push((
                     dir.as_path(),
                     Candidate {
+                        hint: hint(&s),
                         service: s,
                         source: "JetBrains".into(),
-                        hint: hint.into(),
                         origin: origin.clone(),
                         warnings: notes,
                     },

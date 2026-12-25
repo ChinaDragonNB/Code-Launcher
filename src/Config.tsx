@@ -19,7 +19,7 @@ import { Runtime, useInstalled } from './Sdk'
 
 type Close = { close: () => void }
 type Commit = (services: Service[], run: boolean) => Promise<void>
-type TextKey = Exclude<keyof Service, 'kind' | 'id'>
+type TextKey = Exclude<keyof Service, 'kind' | 'id' | 'worktree'>
 
 function Row({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -122,7 +122,14 @@ export function Config({
   }, [s])
   function changeType(kind: Kind) {
     if (s.kind === kind) return
-    set({ ...create(kind, s.cwd), id: s.id, name: s.name, env: s.env, envFile: s.envFile })
+    set({
+      ...create(kind, s.cwd),
+      id: s.id,
+      worktree: s.worktree,
+      name: s.name,
+      env: s.env,
+      envFile: s.envFile,
+    })
     fail('')
   }
   async function choose(key: TextKey, directory: boolean) {
@@ -467,7 +474,7 @@ export function Importer({
     JSON.stringify(
       s,
       Object.keys(s)
-        .filter((k) => k !== 'id')
+        .filter((k) => k !== 'id' && k !== 'worktree')
         .sort(),
     )
   const known = new Set(existing.map(key))

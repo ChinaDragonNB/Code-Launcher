@@ -12,6 +12,7 @@ import {
   FolderInput,
   ListTree,
   OctagonX,
+  Pencil,
   Play,
   Plus,
   RotateCw,
@@ -42,8 +43,8 @@ type Props = {
   run: (s: Service[], action: Action) => void
   menu: (e: MouseEvent, s: Service) => void
 }
-type Add = { custom: () => void; add: () => void; importProject: () => void }
-export type View = 'type' | 'project' | 'running'
+export type Add = { custom: () => void; add: () => void; importProject: () => void }
+export type View = 'type' | 'project' | 'orca' | 'running'
 
 export function Tree({
   rows,
@@ -226,6 +227,9 @@ export function Tree({
 
 export function Services({
   rows,
+  detected,
+  replaced,
+  edit,
   current,
   states,
   select,
@@ -241,6 +245,9 @@ export function Services({
   query,
 }: Props &
   Add & {
+    detected: ReadonlyMap<string, { source: string; inherited: boolean }>
+    replaced: ReadonlySet<string>
+    edit: (s: Service) => void
     scope: string
     reset: () => void
     view: View
@@ -254,12 +261,14 @@ export function Services({
   const hasStopped = targets.some((s) => !states[s.id]?.active),
     hasRunning = targets.some((s) => states[s.id]?.active)
   const title = scope
-    ? view === 'project'
+    ? view === 'project' || view === 'orca'
       ? base(scope)
       : types[rows[0]?.kind] || scope
     : view === 'running'
       ? t('运行中', 'Running')
-      : t('全部服务', 'All Services')
+      : view === 'orca'
+        ? t('已保存的 Orca 服务', 'Saved Orca Services')
+        : t('全部服务', 'All Services')
   return (
     <>
       <div className="panel-head list-head">
@@ -336,6 +345,13 @@ export function Services({
         {rows.map((s) => {
           const st = states[s.id],
             active = !!st?.active
+          const auto = detected.get(s.id)
+          const source = replaced.has(s.id)
+            ? t('旧工作树', 'Previous worktree')
+            : auto && (auto.inherited ? t('原仓库', 'Original') : t('自动识别', 'Detected'))
+          const hint = auto
+            ? source + ' · ' + auto.source + '\n' + t('首次运行时保存配置', 'Saved on first run')
+            : source
           return (
             <div
               key={s.id}
@@ -356,9 +372,17 @@ export function Services({
                   setChecked(e.target.checked ? [...checked, s.id] : checked.filter((id) => id !== s.id))
                 }
               />
-              <div className="row service-name" title={s.name + '\n' + homePath(s.cwd)}>
+              <div
+                className="row service-name"
+                title={[s.name, homePath(s.cwd), hint].filter(Boolean).join('\n')}
+              >
                 <Brand kind={s.kind} size={17} />
                 <span className="ellipsis">{s.name}</span>
+                {source && (
+                  <small className="orca-source" title={hint}>
+                    {source}
+                  </small>
+                )}
               </div>
               <span className="type-column ellipsis">{label(s)}</span>
               <StatusDot status={st} full />
@@ -399,18 +423,28 @@ export function Services({
                     <RotateCw />
                   </Tool>
                 ) : (
-                  <Tool className="green" title={t('运行', 'Run')} onClick={() => run([s], 'start')}>
+                  <Tool
+                    className="green"
+                    title={auto ? t('保存并运行', 'Save and Run') : t('运行', 'Run')}
+                    onClick={() => run([s], 'start')}
+                  >
                     <Play />
                   </Tool>
                 )}
-                <Tool
-                  title={st?.phase === 'stopping' ? t('强制停止', 'Force Stop') : t('停止', 'Stop')}
-                  className="red"
-                  disabled={!active}
-                  onClick={() => run([s], 'stop')}
-                >
-                  {st?.phase === 'stopping' ? <OctagonX /> : <Square />}
-                </Tool>
+                {auto ? (
+                  <Tool title={t('编辑运行配置…', 'Edit Configuration…')} onClick={() => edit(s)}>
+                    <Pencil />
+                  </Tool>
+                ) : (
+                  <Tool
+                    title={st?.phase === 'stopping' ? t('强制停止', 'Force Stop') : t('停止', 'Stop')}
+                    className="red"
+                    disabled={!active}
+                    onClick={() => run([s], 'stop')}
+                  >
+                    {st?.phase === 'stopping' ? <OctagonX /> : <Square />}
+                  </Tool>
+                )}
                 <Tool title={t('更多操作', 'More Actions')} onClick={(e) => menu(e, s)}>
                   <EllipsisVertical />
                 </Tool>
@@ -434,7 +468,7 @@ export function Services({
   )
 }
 
-export function Welcome({ add, importProject, sample, custom }: { sample: () => void } & Add) {
+export function Welcome({ sample, ...actions }: { sample: () => void } & Add) {
   return (
     <div className="welcome">
       <div className="diagram" aria-hidden="true">
@@ -460,25 +494,31 @@ export function Welcome({ add, importProject, sample, custom }: { sample: () => 
       </div>
       <h1>Code Launcher</h1>
       <p>{t('导入项目，集中启动和管理本地服务', 'Import projects to run and manage local services')}</p>
-      <div className="row">
-        <button className="btn primary" onClick={importProject}>
-          <FolderInput />
-          {t('导入项目', 'Import Project')}
-          <kbd>⌘O</kbd>
-        </button>
-        <button className="btn" onClick={add}>
-          <Plus />
-          {t('新建服务', 'New Service')}
-          <kbd>⌘N</kbd>
-        </button>
-        <button className="btn" onClick={custom}>
-          <SquareTerminal />
-          {t('自定义启动', 'Custom Command')}
-        </button>
-      </div>
+      <NewServiceActions {...actions} />
       <button className="link" onClick={sample}>
         {t('载入示例服务', 'Load Sample Services')}
         <ChevronRight size={14} />
+      </button>
+    </div>
+  )
+}
+
+export function NewServiceActions({ add, importProject, custom, project }: Add & { project?: boolean }) {
+  return (
+    <div className="row">
+      <button className="btn primary" onClick={importProject}>
+        <FolderInput />
+        {project ? t('导入运行配置', 'Import Configurations') : t('导入项目', 'Import Project')}
+        <kbd>⌘O</kbd>
+      </button>
+      <button className="btn" onClick={add}>
+        <Plus />
+        {t('新建服务', 'New Service')}
+        <kbd>⌘N</kbd>
+      </button>
+      <button className="btn" onClick={custom}>
+        <SquareTerminal />
+        {t('自定义启动', 'Custom Command')}
       </button>
     </div>
   )

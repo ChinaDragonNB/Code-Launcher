@@ -33,6 +33,7 @@ import {
   Folder,
   FolderInput,
   FolderOpen,
+  GitBranch,
   Layers3,
   Hammer,
   Laptop,
@@ -62,6 +63,8 @@ import {
 } from './model'
 import { Config, Importer } from './Config'
 import { Services, Tree, Welcome, type View } from './Services'
+import { OrcaOverview, OrcaTree, useOrca } from './Orca'
+import { belongsToOrca, bindService, inProject, serviceInProject, orcaConfig } from './orcaScan'
 import { Brand, Dialog, Menu, Tool, type Item, type Popup, type ShowMenu } from './ui'
 import { Console } from './Console'
 import mark from './mark.svg'
@@ -173,6 +176,17 @@ function Workspace({
     window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => showNotice(''), 4600)
   }, [])
+  const orca = useOrca(space, notify, view === 'orca', ready ? data : undefined, setData)
+  const isOrca = (s: Service) => belongsToOrca(s, orca.root, orca.projects, space.home)
+  const catalog = view === 'orca' ? orca.orcaSaved : orca.regular
+  const visible = view === 'running' ? data : catalog
+  const orcaProject = view === 'orca' ? scope : ''
+  const selectedProject = orca.projects?.find((p) => p.path === orcaProject)
+  useEffect(() => {
+    if (orcaProject && !selectedProject) {
+      selectGroup('')
+    }
+  }, [orcaProject, selectedProject])
   const language = locale(preferences)
   useEffect(() => {
     if (!isTauri()) return
@@ -190,12 +204,13 @@ function Workspace({
       .catch((e) => notify(String(e)))
       .finally(() => loaded(true))
   }, [notify, refresh, space.id])
-  const runningCount = data.filter((s) => running(s, states)).length
+  // Keep polling the entire workspace so hidden processes remain stoppable.
+  const anyRunning = data.some((s) => running(s, states))
   useEffect(() => {
-    if (!runningCount) return
+    if (!anyRunning) return
     const timer = window.setInterval(() => refresh().catch((e) => notify(String(e))), 450)
     return () => clearInterval(timer)
-  }, [refresh, notify, runningCount])
+  }, [refresh, notify, anyRunning])
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     const sync = (event: StorageEvent) => {
@@ -213,31 +228,40 @@ function Workspace({
       media.removeEventListener('change', updateAppearance)
     }
   }, [preferences])
-  const totals = Object.values(states).reduce(
-    (total, s) => {
+  const totals = visible.reduce(
+    (total, service) => {
+      const s = states[service.id]
       if (s?.active) {
+        total.running++
         total.cpu += s.cpu
         total.rss += s.rss
       }
       return total
     },
-    { cpu: 0, rss: 0 },
+    { cpu: 0, rss: 0, running: 0 },
   )
   const format = (n: number) => n.toLocaleString(loc, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
   const memory =
     totals.rss >= 1048576 ? format(totals.rss / 1048576) + ' GB' : format(totals.rss / 1024) + ' MB'
 
-  const filtered = data.filter((s) => {
+  const filtered = visible.filter((s) => {
     const st = states[s.id]
     const q = query.trim().replace(/^:/, '')
     const port = st && [...st.ports, ...st.udp].some((p) => String(p).includes(q))
     return (matches(s, query) || port) && (view !== 'running' || running(s, states))
   })
-  const rows = filtered.filter((s) => !scope || (view === 'project' ? s.cwd : s.kind) === scope)
+  function inScope(s: Service) {
+    if (view === 'orca') {
+      if (selectedProject) return serviceInProject(s, selectedProject, space.home)
+      return isOrca(s)
+    }
+    return !scope || (view === 'project' ? s.cwd : s.kind) === scope
+  }
+  const rows = orcaProject ? (orca.byPath.get(scope) ?? []) : filtered.filter(inScope)
   const current = rows.find((s) => s.id === chosen)
   const active = current && running(current, states)
   const stopping = current && states[current.id]?.phase === 'stopping'
-  const samples = data.filter(isSample)
+  const samples = orca.regular.filter(isSample)
   const closeMenu = useCallback(() => popup(undefined), [])
   const close = () => dialog(undefined)
   const showMenu: ShowMenu = (e, items, right = false) => {
@@ -257,18 +281,34 @@ function Workspace({
     store.removeItem(activeKey)
     maximize(false)
   }
+  function selectOrca(path: string, service?: Service) {
+    selectGroup(path)
+    if (service) {
+      choose(service.id)
+      toggleBottom(true)
+      if (!orca.detected.has(service.id)) store[activeKey] = service.id
+    }
+  }
   function reset() {
     filter('')
     selectGroup('')
-    if (view === 'running') setView('type')
+    if (view === 'running' || view === 'orca') setView('type')
   }
   function select(s: Service) {
-    if (scope && (view === 'project' ? s.cwd : s.kind) !== scope) setScope('')
+    if (!inScope(s)) {
+      setScope('')
+      if (view === 'orca' && !isOrca(s)) setView('type')
+    }
     choose(s.id)
     store[activeKey] = s.id
   }
+  function showConfiguration(s: Service) {
+    if (!orcaProject || !inScope(s)) reset()
+    if (isOrca(s)) setView('orca')
+    select(s)
+  }
   function switchView(v: View) {
-    if (side && view === v) toggleSide(false)
+    if (view === v) toggleSide(!side)
     else {
       setView(v)
       toggleSide(true)
@@ -276,11 +316,11 @@ function Workspace({
       filter('')
     }
   }
-  function add(cwd = '') {
-    dialog({ type: 'edit', value: create('spring', cwd) })
+  function add(cwd = orcaProject) {
+    edit(bindService(create('spring', cwd), selectedProject, space.home))
   }
   function custom() {
-    edit(create('shell'))
+    edit(bindService(create('shell', orcaProject), selectedProject, space.home))
   }
   function edit(s: Service) {
     dialog({ type: 'edit', value: s })
@@ -289,10 +329,10 @@ function Workspace({
     dialog({ type: 'remove', items })
   }
   async function persist(next: Service[]) {
-    await request('save', { workspaceId: space.id, configs: next })
-    setData(next)
+    setData(await request<Service[]>('save', { workspaceId: space.id, configs: next }))
   }
-  async function run(items: Service[], action: Action) {
+  const savingDetected = useRef(false)
+  async function run(items: Service[], action: Action, alreadySaved = false) {
     const targets = items.filter((s) =>
       action === 'restart'
         ? states[s.id]?.phase !== 'stopping'
@@ -301,10 +341,30 @@ function Workspace({
           : !running(s, states),
     )
     if (!targets.length) return
+    const fresh = alreadySaved ? [] : targets.filter((s) => orca.detected.has(s.id))
+    if (fresh.length) {
+      if (savingDetected.current) return
+      savingDetected.current = true
+      try {
+        await persist([...data, ...fresh])
+      } catch (e) {
+        notify(String(e))
+        return
+      } finally {
+        savingDetected.current = false
+      }
+    }
     if (targets.length === 1 || !current || !targets.includes(current)) select(targets[0])
     if (action !== 'stop') toggleBottom(true)
     const results = await Promise.allSettled(
-      targets.map((s) => request('control', { workspaceId: space.id, id: s.id, action })),
+      targets.map((s) =>
+        request('control', {
+          workspaceId: space.id,
+          id: s.id,
+          action,
+          worktree: selectedProject && inScope(s) ? selectedProject : undefined,
+        }),
+      ),
     )
     const failed = results.find((r) => r.status === 'rejected')
     if (failed?.status === 'rejected') notify(String(failed.reason))
@@ -312,25 +372,32 @@ function Workspace({
   }
   async function commit(items: Service[], start: boolean) {
     const next = [...data]
-    for (const s of items) {
+    const committed = items.map((s) => {
+      const project = orca.projects?.find((p) => inProject(s.cwd, p, space.home))
       const index = next.findIndex((c) => c.id === s.id)
-      if (index < 0) next.push(s)
-      else next[index] = s
-    }
+      if (index >= 0) {
+        next[index] = bindService(s, project, space.home)
+        return next[index]
+      }
+      const inOrca = view === 'orca' || isOrca(s)
+      const config = inOrca && !isSample(s) ? orcaConfig(s, project, space.home) : s
+      next.push(config)
+      return config
+    })
     await persist(next)
+    if (orca.root) orca.rescan()
     close()
-    reset()
-    select(items[0])
+    showConfiguration(committed[0])
     toggleBottom(true)
     maximize(false)
-    if (start) await run(items, 'start')
+    if (start) await run(committed, 'start', true)
   }
   async function importProject() {
     try {
-      const cwd = await pick()
+      const cwd = orcaProject || (await pick())
       if (!cwd) return
       scan(true)
-      const result = await request<Scan>('inspect', { cwd })
+      const result = await request<Scan>('inspect', { cwd, rootOnly: !!orcaProject })
       dialog({ type: 'import', scan: result, cwd })
     } catch (e) {
       notify(String(e))
@@ -367,13 +434,18 @@ function Workspace({
   ]
   function actions(e: MouseEvent, s: Service) {
     const live = running(s, states)
+    const detected = orca.detected.has(s.id)
     const busy = states[s.id]?.phase === 'stopping'
     select(s)
     showMenu(
       e,
       [
         {
-          label: live ? t('重新运行', 'Rerun') : t('运行', 'Run'),
+          label: detected
+            ? t('保存并运行', 'Save and Run')
+            : live
+              ? t('重新运行', 'Rerun')
+              : t('运行', 'Run'),
           icon: live ? <RotateCw className="green" /> : <Play className="green" />,
           shortcut: '⌃R',
           disabled: busy,
@@ -406,32 +478,42 @@ function Workspace({
         {
           label: t('复制配置…', 'Duplicate Configuration…'),
           icon: <CopyPlus />,
-          run: () => edit({ ...s, id: crypto.randomUUID(), name: s.name + t(' 副本', ' copy') }),
+          run: () =>
+            edit({ ...s, worktree: undefined, id: crypto.randomUUID(), name: s.name + t(' 副本', ' copy') }),
         },
-        { label: t('在访达中显示', 'Show in Finder'), icon: <FolderOpen />, run: () => reveal(s) },
-        null,
         {
-          label: t('移除服务…', 'Remove Service…'),
-          danger: true,
-          icon: <Trash2 />,
-          disabled: live,
-          run: () => remove([s]),
+          label: t('在访达中显示', 'Show in Finder'),
+          icon: <FolderOpen />,
+          disabled: detected,
+          run: () => reveal(s),
         },
+        null,
+        detected
+          ? {
+              label: t('保存运行配置', 'Save Configuration'),
+              icon: <Plus />,
+              run: () => commit([s], false).catch((e) => notify(String(e))),
+            }
+          : {
+              label: t('移除服务…', 'Remove Service…'),
+              danger: true,
+              icon: <Trash2 />,
+              disabled: live,
+              run: () => remove([s]),
+            },
       ],
       e.type !== 'contextmenu',
     )
   }
+  const configs = view === 'orca' ? rows : orca.regular
   const configMenu: Item[] = [
-    ...data.map((s) => ({
+    ...configs.map((s) => ({
       label: s.name,
       icon: <Brand kind={s.kind} />,
       checked: s.id === current?.id,
-      run: () => {
-        reset()
-        select(s)
-      },
+      run: () => showConfiguration(s),
     })),
-    ...(data.length ? [null] : []),
+    ...(configs.length ? [null] : []),
     ...configItems,
   ]
   async function showSpaces(e: MouseEvent) {
@@ -461,10 +543,10 @@ function Workspace({
           ...choices,
           null,
           ...configItems,
-          ...(data.length
+          ...(orca.regular.length
             ? [null, { label: t('全部服务', 'All Services'), icon: <Layers3 />, run: reset }]
             : []),
-          ...Array.from(new Set(data.map((s) => s.cwd))).map((cwd) => ({
+          ...Array.from(new Set(orca.regular.map((s) => s.cwd))).map((cwd) => ({
             label: homePath(cwd),
             icon: <Folder />,
             run: () => {
@@ -538,7 +620,7 @@ function Workspace({
     custom,
     importProject,
   }
-  const empty = !data.length
+  const empty = view === 'orca' ? !rows.length : !visible.length
   const consoleShown = !!current && bottom
   return (
     <div className="app">
@@ -567,13 +649,21 @@ function Workspace({
           {current ? <Brand kind={current.kind} /> : <SquareTerminal size={16} />}
           <span className="ellipsis">
             {current?.name ||
-              (empty ? t('添加运行配置', 'Add Configuration') : t('选择运行配置', 'Select Configuration'))}
+              (!configs.length
+                ? t('添加运行配置', 'Add Configuration')
+                : t('选择运行配置', 'Select Configuration'))}
           </span>
           <ChevronDown size={14} />
         </button>
         <Tool
           className="green"
-          title={active ? t('重新运行  ⌃R', 'Rerun  ⌃R') : t('运行  ⌃R', 'Run  ⌃R')}
+          title={
+            current && orca.detected.has(current.id)
+              ? t('保存并运行  ⌃R', 'Save and Run  ⌃R')
+              : active
+                ? t('重新运行  ⌃R', 'Rerun  ⌃R')
+                : t('运行  ⌃R', 'Run  ⌃R')
+          }
           disabled={!current || stopping}
           onClick={() => current && run([current], active ? 'restart' : 'start')}
         >
@@ -594,7 +684,13 @@ function Workspace({
           <EllipsisVertical />
         </Tool>
         <div className="divider" />
-        <Tool title={t('搜索服务  ⌘F', 'Find Service  ⌘F')} onClick={focusSearch}>
+        <Tool
+          title={
+            view === 'orca' ? t('搜索项目  ⌘F', 'Find Project  ⌘F') : t('搜索服务  ⌘F', 'Find Service  ⌘F')
+          }
+          disabled={view === 'orca' && !orca.root}
+          onClick={focusSearch}
+        >
           <Search />
         </Tool>
         <Tool title={t('设置  ⌘,', 'Settings  ⌘,')} onClick={() => dialog({ type: 'settings' })}>
@@ -618,12 +714,19 @@ function Workspace({
             <Folder />
           </Tool>
           <Tool
+            title={t('Orca 工作空间', 'Orca Workspace')}
+            aria-pressed={side && view === 'orca'}
+            onClick={() => switchView('orca')}
+          >
+            <GitBranch />
+          </Tool>
+          <Tool
             title={t('运行中的服务', 'Running Services')}
             aria-pressed={side && view === 'running'}
             onClick={() => switchView('running')}
           >
             <CirclePlay />
-            {!!runningCount && <i />}
+            {anyRunning && <i />}
           </Tool>
           <div className="grow" />
           <Tool
@@ -638,13 +741,24 @@ function Workspace({
         {side && (
           <>
             <aside className="island" style={{ width }}>
-              <Tree
-                {...shared}
-                rows={filtered}
-                filter={filter}
-                selectGroup={selectGroup}
-                showMenu={showMenu}
-              />
+              {view === 'orca' ? (
+                <OrcaTree
+                  key={orca.root}
+                  orca={orca}
+                  scope={scope}
+                  select={selectOrca}
+                  states={states}
+                  current={current}
+                />
+              ) : (
+                <Tree
+                  {...shared}
+                  rows={filtered}
+                  filter={filter}
+                  selectGroup={selectGroup}
+                  showMenu={showMenu}
+                />
+              )}
             </aside>
             <div
               className="sash vertical"
@@ -658,12 +772,27 @@ function Workspace({
         )}
         <main>
           {empty ? (
-            <section className="island grow">{ready && <Welcome {...shared} sample={sample} />}</section>
+            <section className="island grow">
+              {ready &&
+                (view === 'orca' ? (
+                  <OrcaOverview {...shared} orca={orca} showProjects={focusSearch} />
+                ) : (
+                  <Welcome {...shared} sample={sample} />
+                ))}
+            </section>
           ) : (
             <>
               {!(max && consoleShown) && (
                 <section className="island grow overview">
-                  <Services {...shared} rows={rows} reset={reset} reveal={reveal} />
+                  <Services
+                    {...shared}
+                    rows={rows}
+                    detected={orca.detected}
+                    replaced={orca.replaced}
+                    edit={edit}
+                    reset={orcaProject ? () => selectGroup('') : reset}
+                    reveal={reveal}
+                  />
                 </section>
               )}
               {current && bottom && (
@@ -708,7 +837,12 @@ function Workspace({
         {current && (
           <>
             <ChevronRight size={13} />
-            <button className="status-folder" onClick={() => reveal(current)} title={current.cwd}>
+            <button
+              className="status-folder"
+              disabled={orca.detected.has(current.id)}
+              onClick={() => reveal(current)}
+              title={current.cwd}
+            >
               <Folder size={14} />
               {base(current.cwd)}
             </button>
@@ -728,11 +862,12 @@ function Workspace({
             toggleSide(true)
           }}
         >
-          <i className={runningCount ? 'online' : ''} />
-          {runningCount} {t('个运行中', 'running')}
+          <i className={totals.running ? 'online' : ''} />
+          {totals.running} {t('个运行中', 'running')}
         </button>
-        <button onClick={reset}>
-          {t('共', 'Total')} {data.length} {t('个服务', data.length === 1 ? 'service' : 'services')}
+        <button onClick={view === 'orca' ? () => selectGroup('') : reset}>
+          {view === 'orca' ? t('已保存', 'Saved') : t('共', 'Total')} {catalog.length}{' '}
+          {t('个服务', catalog.length === 1 ? 'service' : 'services')}
         </button>
         <div className="divider" />
         <span className="encoding">UTF-8</span>
@@ -742,8 +877,8 @@ function Workspace({
             <div
               className="totals"
               title={t(
-                '所有活动服务及其子进程的 CPU 和常驻内存总和',
-                'Total CPU usage and resident memory of all active services and their children',
+                '当前视图中运行服务及其子进程的 CPU 和常驻内存总和',
+                'Total CPU usage and resident memory of running services and their children in this view',
               )}
             >
               {t('总计', 'Total')}
@@ -759,7 +894,7 @@ function Workspace({
       {modal?.type === 'edit' && (
         <Config
           initial={modal.value}
-          editing={data.some((s) => s.id === modal.value.id)}
+          editing={orca.detected.has(modal.value.id) || data.some((s) => s.id === modal.value.id)}
           close={close}
           commit={commit}
         />
@@ -768,7 +903,7 @@ function Workspace({
         <Importer
           scan={modal.scan}
           cwd={modal.cwd}
-          existing={data}
+          existing={selectedProject ? data.filter(inScope) : data}
           close={close}
           commit={commit}
           manual={() => add(modal.cwd)}
@@ -806,9 +941,11 @@ function Workspace({
                 className="btn danger"
                 onClick={async () => {
                   try {
-                    await persist(data.filter((s) => !modal.items.includes(s)))
+                    await persist(data.filter((s) => !modal.items.some((item) => item.id === s.id)))
+                    if (orca.root) orca.rescan()
                     close()
-                    reset()
+                    if (orcaProject) selectGroup(orcaProject)
+                    else reset()
                     await refresh()
                   } catch (e) {
                     close()
