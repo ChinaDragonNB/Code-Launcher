@@ -716,10 +716,44 @@ main {
   -webkit-user-select: text;
 }
 .console-view {
+  --ansi-0: var(--ink);
+  --ansi-1: #c3343b;
+  --ansi-2: #177a42;
+  --ansi-3: #926000;
+  --ansi-4: #285ac5;
+  --ansi-5: #983fa2;
+  --ansi-6: #00767d;
+  --ansi-7: #686c75;
+  --ansi-8: #777b84;
+  --ansi-9: #dc2934;
+  --ansi-10: #168651;
+  --ansi-11: #ae6900;
+  --ansi-12: #3570dc;
+  --ansi-13: #b33ab2;
+  --ansi-14: #00848e;
+  --ansi-15: #555963;
   font: 12.5px/22px var(--mono);
   font-variant-ligatures: none;
   white-space: pre;
   tab-size: 4;
+}
+:root[data-theme='dark'] .console-view {
+  --ansi-0: #a4abb4;
+  --ansi-1: #f07479;
+  --ansi-2: #6dbd80;
+  --ansi-3: #e1ae64;
+  --ansi-4: #71a5ed;
+  --ansi-5: #c98bdd;
+  --ansi-6: #56b6c2;
+  --ansi-7: #c4c7cc;
+  --ansi-8: #91969f;
+  --ansi-9: #ff9095;
+  --ansi-10: #91dc9f;
+  --ansi-11: #f5ce83;
+  --ansi-12: #91baff;
+  --ansi-13: #e2a5ef;
+  --ansi-14: #79d4da;
+  --ansi-15: #fff;
 }
 .wrap {
   white-space: pre-wrap;
@@ -737,36 +771,34 @@ main {
   -webkit-user-select: none;
   user-select: none;
 }
-.log-line span {
+.log-line > span {
   flex: 1;
+}
+.log-line.system,
+.log-line.command {
+  color: var(--muted);
 }
 .log-line b {
   font-weight: 500;
 }
-.log-line.system {
-  color: var(--muted);
-}
-.log-line.command {
-  color: var(--link);
-}
 .log-line.err,
 .log-line.error,
-.ERROR,
-.FAILURE {
+.log-line .ERROR,
+.log-line .FAILURE {
   color: var(--red);
 }
-.INFO,
-.SUCCESS {
+.log-line .INFO,
+.log-line .SUCCESS {
   color: var(--green);
 }
-.WARN {
+.log-line .WARN {
   color: var(--amber);
 }
-.url {
+.log-line .url {
   color: var(--link);
 }
-.DEBUG,
-.TRACE {
+.log-line .DEBUG,
+.log-line .TRACE {
   color: var(--purple);
 }
 .find-log {

@@ -286,6 +286,13 @@ export function helpTopics(): Topic[] {
           ),
         ],
         [
+          t('查看启动信息', 'Check startup details'),
+          t(
+            '控制台顶部显示已配置的 Spring Profile 和检测到的监听端口。服务输出会保留原有的 ANSI 颜色。如需额外显示每行日志的接收时间，在「设置 → 外观」中开启「显示日志时间」。',
+            'The console shows the configured Spring profile and detected ports above the output. It preserves ANSI colors. To add a timestamp for each line, enable Show log timestamps in Settings → Appearance.',
+          ),
+        ],
+        [
           t('筛选和复制日志', 'Filter and copy logs'),
           t(
             '点击控制台的放大镜，输入 ERROR 等关键词。点击「复制日志」会复制筛选结果。清空搜索框可恢复全部日志。',

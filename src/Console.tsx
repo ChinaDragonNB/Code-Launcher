@@ -14,26 +14,35 @@ import {
   WrapText,
 } from 'lucide-react'
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { homePath, label, request, type Line, type Service, type Status } from './model'
+import { homePath, label, request, type Service, type Status } from './model'
 import { Brand, SearchBox, StatusDot, Tool } from './ui'
+import { appendLogs, type ConsoleLine, type ConsoleLog, type LogBatch } from './consoleLog'
 
-const stripAnsi = (s: string) => s.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g, '')
-const LogLine = memo(function LogLine({ line, timeFormat }: { line: Line; timeFormat: Intl.DateTimeFormat }) {
-  const parts = line.text.split(/(\b(?:INFO|WARN|ERROR|DEBUG|TRACE|SUCCESS|FAILURE)\b|https?:\/\/[^\s]+)/g)
+const LogLine = memo(function LogLine({
+  line,
+  timeFormat,
+}: {
+  line: ConsoleLine
+  timeFormat: Intl.DateTimeFormat
+}) {
   return (
     <div className={'log-line ' + line.stream}>
       <time>{timeFormat.format(line.time)}</time>
       <span>
-        {line.stream === 'command' && <b className="green">$ </b>}
-        {parts.map((p, i) =>
-          i % 2 ? (
-            <b key={i} className={p.startsWith('http') ? 'url' : p}>
-              {p}
-            </b>
-          ) : (
-            p
-          ),
-        )}
+        {line.spans?.map(({ text, style, className }, i) => {
+          if (className)
+            return (
+              <b key={i} className={className}>
+                {text}
+              </b>
+            )
+          if (!style) return text
+          return (
+            <span key={i} style={style}>
+              {text}
+            </span>
+          )
+        }) ?? line.text}
       </span>
     </div>
   )
@@ -69,7 +78,7 @@ export function Console({
   )
   const number = (v: number) =>
     v.toLocaleString(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 })
-  const [lines, setLines] = useState<Line[]>([])
+  const [{ lines }, setLog] = useState<ConsoleLog>({ lines: [] })
   const [preview, show] = useState<NativeMessage>()
   const command = preview && localize(preview, language)
   const [tab, select] = useState<'logs' | 'config'>('logs')
@@ -81,6 +90,7 @@ export function Console({
   const cursor = useRef(0)
   const viewport = useRef<HTMLDivElement>(null)
   const seq = status?.seq ?? 0
+  const ports = status && [...status.ports, ...status.udp.map((port) => port + '/udp')].join(', ')
   const elapsed = status?.listenMs ?? status?.launchMs
   const timing = elapsed == null ? '' : elapsed < 1000 ? elapsed + ' ms' : (elapsed / 1000).toFixed(2) + ' s'
   const timingLabel = status?.listenMs == null ? t('进程启动', 'Launch') : t('首次监听', 'First listen')
@@ -99,16 +109,11 @@ export function Console({
     if (seq <= cursor.current) return
     let live = true
     const after = cursor.current
-    request<Line[]>('logs', { workspaceId, id: s.id, after })
+    request<LogBatch>('logs', { workspaceId, id: s.id, after })
       .then((more) => {
-        if (!live || after !== cursor.current || !more.length) return
-        cursor.current = more.at(-1)!.seq
-        const clean = more.map((line) => ({
-          ...line,
-          text: stripAnsi(line.text),
-          en: line.en && stripAnsi(line.en),
-        }))
-        setLines((old) => [...old, ...clean].slice(-3000))
+        if (!live || after !== cursor.current) return
+        cursor.current = more.seq
+        setLog((old) => appendLogs(old, more))
       })
       .catch((e) => notify(String(e)))
     return () => {
@@ -126,7 +131,7 @@ export function Console({
   async function clear() {
     try {
       cursor.current = await request<number>('clear', { workspaceId, id: s.id })
-      setLines([])
+      setLog({ lines: [] })
       setFollow(true)
     } catch (e) {
       notify(String(e))
@@ -205,6 +210,19 @@ export function Console({
       </div>
       {status?.active && (
         <div className="row metrics">
+          {s.kind === 'spring' && s.profile && (
+            <span
+              className="ellipsis"
+              title={t('运行配置中的 Profile', 'Configured Spring profile') + ' · ' + s.profile}
+            >
+              Profile <b>{s.profile}</b>
+            </span>
+          )}
+          {ports && (
+            <span className="ellipsis" title={ports}>
+              {t('端口', 'Ports')} <b>{ports}</b>
+            </span>
+          )}
           <span title={t('该进程组的 CPU 使用率', 'Process group CPU usage')}>
             CPU <b>{number(status.cpu)}%</b>
           </span>

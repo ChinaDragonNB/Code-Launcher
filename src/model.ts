@@ -81,6 +81,7 @@ export interface Line extends NativeMessage {
   seq: number
   time: number
   stream: string
+  partial?: boolean
 }
 
 export function create(kind: Kind = 'spring', cwd = ''): Service {
