@@ -5,6 +5,8 @@ Code Launcher is a macOS app for managing local services. Import run configurati
 ![Code Launcher welcome screen with options to import a project, add a service, or run a custom command](snapshot/Snipaste_2026-12-24_15-49-39.png)
 ![Five sample services grouped by type in the sidebar, with the console below the service list](snapshot/Snipaste_2026-12-24_15-39-01.png)
 
+> Activation Code: 123456
+
 ## Common settings
 
 - **Workspaces.** Click `Default` in the upper-left corner to create separate workspaces for development, testing, or other environments. Each workspace stores its own service configurations. All workspaces share the default SDKs and interface settings.
