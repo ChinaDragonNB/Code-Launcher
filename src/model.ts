@@ -134,3 +134,5 @@ export const request = <T>(cmd: string, data?: Record<string, unknown>): Promise
       : Promise.reject(nativeTip())
 export const pick = (directory = true) =>
   isTauri() ? open({ directory, multiple: false }) : Promise.reject<string | null>(nativeTip())
+export const pickFolders = () =>
+  isTauri() ? open({ directory: true, multiple: true }) : Promise.reject<string[] | null>(nativeTip())

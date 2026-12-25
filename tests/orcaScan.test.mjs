@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  applyBindings,
   bindService,
+  closestProject,
   finishScan,
   inProject,
   mergeServices,
   orcaConfig,
+  readRoots,
   refreshProjects,
   rescanProjects,
+  selectRoots,
+  serviceProject,
+  uniqueRoots,
+  updateWorkspaces,
 } from '../src/orcaScan.ts'
 
 const project = { path: '/orca/Repo/dev', group: 'Repo', identity: 'a' }
@@ -17,6 +24,114 @@ const second = { ...first, id: 'second', runtime: 'node22' }
 const result = {
   items: [first, second].map((service) => ({ service, source: 'Code Launcher', inherited: true })),
 }
+
+test('workspace preferences accept the old path and keep unique folders in selection order', () => {
+  assert.deepEqual(readRoots('/Old Workspace/'), ['/Old Workspace'])
+  const paths = ['/one/Dev', '/two/Dev', '/one/Dev/']
+  assert.deepEqual(uniqueRoots(paths), ['/one/Dev', '/two/Dev'])
+  assert.deepEqual(readRoots(JSON.stringify([...paths, null, 4, ''])), ['/one/Dev', '/two/Dev'])
+  assert.deepEqual(readRoots(null), [])
+  assert.deepEqual(readRoots('[broken'), [])
+})
+
+test('workspaces group by path in selection order even with identical names and out-of-order polls', () => {
+  const roots = ['/one/Dev', '/two/Dev']
+  const [a, b] = roots.map((root) => ({ ...project, path: root + '/Repo/dev' }))
+  const saved = [
+    { ...first, cwd: a.path },
+    { ...second, cwd: b.path },
+  ]
+  let state = selectRoots(roots)
+  assert.deepEqual(mergeServices(state.scan, saved, roots).regular, [])
+  state = updateWorkspaces(state, [{ root: roots[1], projects: [b] }])
+  const request = state.scan.queue[0]
+  state = updateWorkspaces(state, [{ root: roots[0], projects: [a] }])
+  assert.deepEqual(
+    state.groups.map((g) => [g.root, g.projects]),
+    [
+      [roots[0], [a]],
+      [roots[1], [b]],
+    ],
+  )
+  assert.deepEqual(state.scan.projects, [a, b])
+  assert.equal(state.scan.queue[0], request)
+  assert.equal(updateWorkspaces(state, [{ root: roots[0], projects: [{ ...a }] }]), state)
+  assert.deepEqual(mergeServices(state.scan, saved, roots).workspaceServices, saved)
+  state = { ...state, scan: finishScan(state.scan, request, { items: [] }) }
+  const cache = state.scan.scans.get(b.path)
+  const stale = state.scan.queue[0]
+  state = updateWorkspaces(state, [{ root: roots[0], projects: [], error: 'unavailable' }])
+  assert.equal(state.groups[0].error, 'unavailable')
+  assert.deepEqual(state.scan.projects, [b])
+  assert.equal(finishScan(state.scan, stale, result), state.scan)
+  state = selectRoots([roots[1]], state)
+  assert.equal(state.scan.scans.get(b.path), cache)
+  assert.equal(updateWorkspaces(state, [{ root: roots[0], projects: [a] }]), state)
+  assert.deepEqual(mergeServices(state.scan, saved, state.roots).regular, [saved[0]])
+  assert.equal(selectRoots([], state).scan.scans.size, 0)
+})
+
+test('overlapping workspace folders share one scan and removing the direct parent restores the outer group', () => {
+  const roots = ['/orca', '/orca/Repo']
+  const direct = { ...project, group: '' }
+  let state = updateWorkspaces(selectRoots(roots), [{ root: roots[0], projects: [project] }])
+  const request = state.scan.queue[0]
+  state = updateWorkspaces(state, [{ root: roots[1], projects: [direct] }])
+  assert.deepEqual(
+    state.groups.map((group) => group.projects),
+    [[], [direct]],
+  )
+  assert.deepEqual(state.scan.queue, [request])
+  assert.equal(state.scan.queue[0], request)
+  state = { ...state, scan: finishScan(state.scan, request, result) }
+  assert.deepEqual(mergeServices(state.scan, [], roots).workspaceServices, [first, second])
+  state = selectRoots([roots[0]], state)
+  assert.deepEqual(state.groups[0].projects, [project])
+  assert.equal(state.scan.scans.get(project.path), result)
+  assert.equal(selectRoots(roots, state).groups[1].projects, undefined)
+})
+
+test('nested worktrees own legacy services and copies once, regardless of folder order', () => {
+  const home = '/Users/dev'
+  const outer = { path: home + '/trees/A', group: '', identity: 'outer' }
+  const inner = { path: outer.path + '/B', group: '', identity: 'inner' }
+  const legacy = { ...first, cwd: '~/trees/A/B/src/../api' }
+  const sibling = { ...second, cwd: inner.path + '-old' }
+  const folders = [
+    { root: home + '/trees', projects: [outer] },
+    { root: outer.path, projects: [inner] },
+  ]
+  for (const order of [folders, [...folders].reverse()]) {
+    const roots = order.map((f) => f.root)
+    const { scan } = updateWorkspaces(selectRoots(roots), folders)
+    const owner = closestProject(legacy.cwd, scan.projects, home)
+    assert.equal(owner, inner)
+    const copy = orcaConfig({ ...legacy, id: 'copy' }, owner, home)
+    assert.equal(copy.worktree.path, inner.path)
+    assert.equal(serviceProject(copy, scan.projects, home), inner)
+    const merged = mergeServices(scan, [legacy, sibling, copy], roots, home)
+    assert.deepEqual(merged.byPath.get(outer.path), [sibling])
+    assert.deepEqual(merged.byPath.get(inner.path), [legacy, copy])
+    assert.equal(merged.workspaceServices.length, 3)
+    const replaced = refreshProjects(scan, [outer, { ...inner, identity: 'new' }])
+    assert.equal(serviceProject(copy, replaced.projects, home), undefined)
+    assert.deepEqual(mergeServices(replaced, [copy], roots, home).workspaceServices, [])
+  }
+})
+
+test('a new nested folder can refine an observation without adopting a replacement or a parent', () => {
+  const outer = { path: '/orca/Repo', identity: 'outer' }
+  const inner = { path: project.path, identity: project.identity }
+  const observed = applyBindings([first], { first: outer }, '')
+  const nested = applyBindings(observed, { first: inner }, '')
+  assert.equal(nested[0].worktree, inner)
+  assert.equal(observed[0].worktree, outer)
+  assert.equal(applyBindings(nested, { first: outer }, ''), nested)
+  assert.equal(applyBindings(nested, { first: { ...inner, identity: 'new' } }, ''), nested)
+  assert.equal(applyBindings(nested, { first: inner }, ''), nested)
+  const moved = [{ ...first, cwd: '/outside' }]
+  assert.equal(applyBindings(moved, { first: inner }, ''), moved)
+})
 
 test('replacing a worktree invalidates only its own results, even when the path is unchanged', () => {
   const old = {
@@ -83,17 +198,36 @@ test('Services and Projects exclude Orca saves and earlier manual imports from t
   const legacy = { ...second, id: 'legacy', cwd: project.path + '/api' }
   const saved = [ordinary, manual, detached, legacy]
   const discovery = { projects: [project], error: '', scans: new Map([[project.path, result]]) }
-  const merged = mergeServices(discovery, saved, '/orca/')
+  const merged = mergeServices(discovery, saved, ['/orca/'])
   assert.deepEqual(merged.regular, [ordinary])
   assert.deepEqual(merged.orcaSaved, [manual, detached, legacy])
   assert.deepEqual(merged.byPath.get(project.path), [manual, legacy, first, second])
-  assert.deepEqual(mergeServices(refreshProjects(discovery, []), saved, '/orca').regular, [ordinary])
-  assert.deepEqual(mergeServices({ error: '', scans: new Map() }, saved, '/other').regular, [
+  assert.deepEqual(mergeServices(refreshProjects(discovery, []), saved, ['/orca']).regular, [ordinary])
+  assert.deepEqual(mergeServices({ error: '', scans: new Map() }, saved, ['/other']).regular, [
     ordinary,
     legacy,
   ])
   assert.equal(orcaConfig(manual), manual)
   assert.equal(saved.length, 4)
+})
+
+test('Worktree totals follow the selected folder and include detected services only once', () => {
+  const local = orcaConfig(first, project)
+  const remote = { path: '/other/Repo/dev', group: 'Repo', identity: 'remote' }
+  const elsewhere = orcaConfig({ ...first, id: 'other', cwd: remote.path }, remote)
+  const saved = [local, elsewhere]
+  const empty = { error: '', scans: new Map() }
+  const found = refreshProjects(empty, [project])
+  const scanned = finishScan(found, found.queue[0], {
+    items: [{ service: local, source: 'JetBrains', inherited: false }, result.items[1]],
+  })
+  assert.deepEqual(mergeServices(empty, saved).workspaceServices, [])
+  assert.deepEqual(mergeServices(scanned, saved, ['/orca']).workspaceServices, [local, second])
+  assert.deepEqual(mergeServices(refreshProjects(scanned, []), saved, ['/orca']).workspaceServices, [])
+  const changed = mergeServices(refreshProjects(empty, [remote]), saved, ['/other'])
+  assert.deepEqual(changed.workspaceServices, [elsewhere])
+  assert.deepEqual(changed.byPath.get(remote.path), [elsewhere])
+  assert.deepEqual(mergeServices(empty, saved).orcaSaved, saved)
 })
 
 test('a replacement does not adopt the previous running service or its manual overrides', () => {
@@ -105,8 +239,9 @@ test('a replacement does not adopt the previous running service or its manual ov
     error: '',
     scans: new Map([[project.path, { items: [{ service: fresh, source: 'JetBrains', inherited: false }] }]]),
   }
-  const merged = mergeServices(state, [old], '/orca')
+  const merged = mergeServices(state, [old], ['/orca'])
   assert.deepEqual(merged.byPath.get(project.path), [fresh])
+  assert.deepEqual(merged.workspaceServices, [fresh])
   assert.deepEqual(merged.orcaSaved, [old])
   assert.deepEqual([...merged.replaced], [old.id])
   const running = new Set([old.id])
@@ -127,7 +262,7 @@ test('batch actions use the normalized working directory, including home aliases
   const alias = { ...second, cwd: '~/orca/Repo/dev/../main' }
   const outside = { ...first, id: 'outside', cwd: project.path + '/../../../elsewhere' }
   const state = { projects: [a, b], error: '', scans: new Map() }
-  const merged = mergeServices(state, [moved, alias, outside], '/orca')
+  const merged = mergeServices(state, [moved, alias, outside], ['/orca'])
   assert.deepEqual(merged.byPath.get(a.path), [])
   assert.deepEqual(merged.byPath.get(b.path), [moved, alias])
   assert.deepEqual(merged.regular, [outside])
@@ -141,7 +276,7 @@ test('legacy home-relative imports stay isolated before discovery, after removal
   const start = { error: '', scans: new Map() }
   const found = refreshProjects(start, [tree])
   for (const state of [start, found, refreshProjects(found, []), refreshProjects(found, [], 'unavailable')]) {
-    const merged = mergeServices(state, [legacy, ordinary], home + '/orca', home)
+    const merged = mergeServices(state, [legacy, ordinary], [home + '/orca'], home)
     assert.deepEqual(merged.orcaSaved, [legacy])
     assert.deepEqual(merged.regular, [ordinary])
   }

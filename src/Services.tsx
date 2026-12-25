@@ -266,9 +266,7 @@ export function Services({
       : types[rows[0]?.kind] || scope
     : view === 'running'
       ? t('运行中', 'Running')
-      : view === 'orca'
-        ? t('已保存的 Orca 服务', 'Saved Orca Services')
-        : t('全部服务', 'All Services')
+      : t('全部服务', 'All Services')
   return (
     <>
       <div className="panel-head list-head">

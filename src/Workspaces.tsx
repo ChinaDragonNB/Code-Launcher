@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CircleHelp, Layers3, Pencil, Plus, RotateCcw, Trash2, TriangleAlert } from 'lucide-react'
 import { t } from './locale'
 import { request } from './model'
+import { readRoots } from './orcaScan'
 import type { Item } from './ui'
 import './workspaces.css'
 
@@ -26,7 +27,7 @@ export function listSpaces() {
   const orcaRoots = Object.fromEntries(
     Object.keys(localStorage)
       .filter((key) => key.startsWith(prefix))
-      .map((key) => [key.slice(prefix.length), localStorage.getItem(key)]),
+      .map((key) => [key.slice(prefix.length), readRoots(localStorage.getItem(key))]),
   )
   return request<Space[]>('workspace_list', { orcaRoots })
 }
@@ -243,8 +244,8 @@ export function WorkspaceDialog({
                 {t('将移除该空间的全部 ', 'This removes all ')}
                 {count}
                 {t(
-                  ' 个服务配置（含 Orca）和日志，无法撤销。项目文件和全局设置会保留。',
-                  ' service configurations (including Orca) and their logs. This cannot be undone. Project files and global settings are kept.',
+                  ' 个服务配置（含 Worktree）和日志，无法撤销。项目文件和全局设置会保留。',
+                  ' service configurations (including Worktree) and their logs. This cannot be undone. Project files and global settings are kept.',
                 )}
               </p>
               {current.hasRunning && (

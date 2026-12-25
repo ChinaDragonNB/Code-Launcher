@@ -1,17 +1,32 @@
 import { Fragment, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
-import { ChevronDown, ChevronRight, Folder, FolderOpen, GitBranch, RefreshCw, Search, X } from 'lucide-react'
-import { t } from './locale'
-import { base, homePath, pick, request, type Service, type States, type Worktree } from './model'
+import {
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  GitBranch,
+  PanelLeftOpen,
+  Plus,
+  RefreshCw,
+  X,
+} from 'lucide-react'
+import { localize, t, type NativeMessage } from './locale'
+import { base, homePath, pick, pickFolders, request, type Service, type States, type Worktree } from './model'
 import { NewServiceActions, type Add } from './Services'
-import { Brand, SearchBox, StatusDot, Tool } from './ui'
+import { Brand, StatusDot, Tool } from './ui'
 import { orcaKey, type Space } from './Workspaces'
 import {
+  applyBindings,
   mergeServices,
   finishScan,
   rescanProjects,
-  refreshProjects,
+  readRoots,
+  selectRoots,
+  uniqueRoots,
+  updateWorkspaces,
   type Detected,
-  type Discovery,
+  type WorkspaceScan,
   type Project,
   type ScanResult,
 } from './orcaScan'
@@ -25,56 +40,58 @@ export function useOrca(
   setSaved: Dispatch<SetStateAction<Service[]>>,
 ) {
   const key = orcaKey(workspaceId)
-  const [root, setRoot] = useState(() => localStorage.getItem(key) ?? '')
-  const [discovery, setDiscovery] = useState<Discovery>({ error: '', scans: new Map() })
-  const { projects, error, scans } = discovery
-  const rescan = () => setDiscovery(rescanProjects)
+  const [state, setState] = useState(() => selectRoots(readRoots(localStorage.getItem(key))))
+  const { roots, groups, scan } = state
+  const { projects, scans } = scan
+  const rescan = () => setState((old) => ({ ...old, scan: rescanProjects(old.scan) }))
   const ready = saved !== undefined
 
   useEffect(() => {
-    if (!root || !ready) return
+    if (!ready) return
     let cancelled = false
     let pending = false
     async function refresh() {
       if (pending) return
       pending = true
       try {
-        const { projects, bindings } = await request<{
-          projects: Project[]
+        const { folders, bindings } = await request<{
+          folders: { root: string; projects: Project[]; error?: NativeMessage }[]
           bindings: Record<string, Worktree>
-        }>('orca_projects', { cwd: root, workspaceId })
+        }>('orca_projects', { roots, workspaceId })
         if (cancelled) return
-        if (Object.keys(bindings).length) {
-          setSaved((old) => {
-            if (!old.some((s) => !s.worktree && bindings[s.id])) return old
-            return old.map((s) => (!s.worktree && bindings[s.id] ? { ...s, worktree: bindings[s.id] } : s))
-          })
-        }
-        setDiscovery((old) => refreshProjects(old, projects))
+        const results = folders.map(({ root, projects, error }) => ({
+          root,
+          projects,
+          error: error && localize(error),
+        }))
+        if (Object.keys(bindings).length) setSaved((old) => applyBindings(old, bindings, home))
+        setState((old) => updateWorkspaces(old, results))
       } catch (e) {
         if (cancelled) return
-        setDiscovery((old) => refreshProjects(old, [], String(e)))
+        const failed = roots.map((root) => ({ root, projects: [], error: String(e) }))
+        setState((old) => updateWorkspaces(old, failed))
       } finally {
         pending = false
       }
     }
+    // An empty selection also invalidates any in-flight native observation.
     void refresh()
-    const timer = window.setInterval(refresh, 5000)
+    const timer = roots.length ? window.setInterval(refresh, 5000) : undefined
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [root, ready, workspaceId, setSaved])
+  }, [roots, ready, workspaceId, setSaved, home])
 
   // Scan one tree at a time. Never merge an in-flight response into a new
   // workspace, a replacement worktree or a manually refreshed scan.
-  const next = discovery.queue?.[0]
+  const next = scan.queue?.[0]
   useEffect(() => {
     if (!active || !next) return
     let cancelled = false
     const store = (result: ScanResult) => {
       if (cancelled) return
-      setDiscovery((old) => finishScan(old, next, result))
+      setState((old) => ({ ...old, scan: finishScan(old.scan, next, result) }))
     }
     request<Detected[]>('orca_services', { cwd: next.path, workspaceId })
       .then((items) => store({ items }))
@@ -84,171 +101,107 @@ export function useOrca(
     }
   }, [active, next, workspaceId])
 
-  const services = useMemo(
-    () => mergeServices(discovery, saved ?? [], root, home),
-    [discovery, saved, root, home],
-  )
+  const services = useMemo(() => mergeServices(scan, saved ?? [], roots, home), [scan, saved, roots, home])
 
-  function change(path: string) {
-    if (path === root) return
-    if (path) localStorage.setItem(key, path)
+  function change(paths: string[]) {
+    if (paths.length) localStorage.setItem(key, JSON.stringify(paths))
     else localStorage.removeItem(key)
-    setDiscovery({ error: '', scans: new Map() })
-    setRoot(path)
+    setState((old) => selectRoots(paths, old))
   }
 
   async function choose() {
     try {
-      const path = await pick()
-      if (path) change(path)
+      const paths = await pickFolders()
+      if (!paths?.length) return
+      const next = uniqueRoots([...roots, ...paths])
+      if (next.length === roots.length) {
+        notify(t('所选工作空间已添加', 'The selected workspaces are already listed.'))
+        return
+      }
+      change(next)
     } catch (e) {
       notify(String(e))
     }
   }
 
-  return { root, projects, error, choose, disconnect: () => change(''), scans, rescan, ...services }
+  async function replace(root: string) {
+    try {
+      const path = await pick()
+      if (!path || path === root) return
+      const next = uniqueRoots(roots.map((r) => (r === root ? path : r)))
+      if (next.length < roots.length) {
+        notify(t('该工作空间已添加', 'This workspace is already listed.'))
+        return
+      }
+      change(next)
+    } catch (e) {
+      notify(String(e))
+    }
+  }
+
+  const disconnect = (root: string) => change(roots.filter((r) => r !== root))
+  return { roots, groups, projects, choose, replace, disconnect, scans, rescan, ...services }
 }
 
-type Orca = ReturnType<typeof useOrca>
-
-export function OrcaTree({
-  orca: { root, projects, error, choose, disconnect, scans, rescan, byPath, detected, orcaSaved },
-  scope,
-  select,
-  states,
-  current,
-}: {
-  orca: Orca
+type TreeProps = {
+  orca: ReturnType<typeof useOrca>
   scope: string
   select: (path: string, service?: Service) => void
   states: States
   current?: Service
-}) {
-  const [query, filter] = useState('')
-  const [closed, collapse] = useState<string[]>([])
-  const term = query.trim().toLowerCase()
-  const rows = projects
-    ?.map(({ group, path }) => {
-      const match = [group, base(path)].join('/').toLowerCase().includes(term)
-      const services = (byPath.get(path) ?? []).filter((s) => match || s.name.toLowerCase().includes(term))
-      return { group, path, services, match }
-    })
-    .filter((p) => p.match || p.services.length)
+}
+
+export function OrcaTree(props: TreeProps) {
+  const { roots, groups, choose, replace, disconnect, rescan } = props.orca
   return (
     <>
       <div className="panel-head tree-head">
-        <strong className="grow">Orca</strong>
-        {root && (
+        <strong className="grow">Worktree</strong>
+        {roots.length > 0 && (
           <>
+            <Tool title={t('添加工作空间', 'Add Workspace')} onClick={choose}>
+              <Plus />
+            </Tool>
             <Tool title={t('重新识别服务', 'Rescan Services')} onClick={rescan}>
               <RefreshCw />
-            </Tool>
-            <Tool title={t('更换 Orca 工作空间', 'Change Orca Workspace')} onClick={choose}>
-              <FolderOpen />
-            </Tool>
-            <Tool title={t('断开 Orca 工作空间', 'Disconnect Orca Workspace')} onClick={disconnect}>
-              <X />
             </Tool>
           </>
         )}
       </div>
-      {!!orcaSaved.length && (
-        <button
-          className={'list-row root-row' + (!scope ? ' selected' : '')}
-          aria-current={!scope}
-          onClick={() => select('')}
-        >
-          <GitBranch size={15} />
-          <span className="ellipsis grow">{t('已保存的 Orca 服务', 'Saved Orca Services')}</span>
-          <small>{orcaSaved.length}</small>
+      {!roots.length ? (
+        <button className="worktree-picker" onClick={choose}>
+          <FolderOpen size={16} />
+          {t('选择工作空间…', 'Select Workspace…')}
         </button>
-      )}
-      {!root ? (
-        <div className="tree-empty orca-empty">
-          <FolderOpen size={24} />
-          <p>{t('选择 Orca 工作空间以自动发现项目', 'Select an Orca workspace to discover projects.')}</p>
-          <button className="btn" onClick={choose}>
-            {t('选择工作空间…', 'Select Workspace…')}
-          </button>
-        </div>
       ) : (
         <>
-          <div className="tree-search">
-            <SearchBox
-              query={query}
-              set={filter}
-              placeholder={t('搜索项目或服务', 'Search projects or services')}
-            />
-          </div>
-          <div className="tree-list">
-            <button className="list-row root-row" onClick={choose} title={root}>
-              <FolderOpen size={16} />
-              <span className="ellipsis grow">{base(root)}</span>
-              <small>{projects?.length}</small>
-            </button>
-            {rows?.map(({ group, path, services }, index) => {
-              const open = !!term || !closed.includes(path)
-              const scan = scans.get(path)
-              return (
-                <Fragment key={path}>
-                  {group && group !== rows[index - 1]?.group && (
-                    <div className="row orca-group">
-                      <Folder size={15} />
-                      <strong className="ellipsis">{group}</strong>
-                    </div>
-                  )}
-                  <div className={group ? 'orca-branch grouped' : 'orca-branch'}>
-                    <div className="row">
-                      <button
-                        className="triangle"
-                        aria-expanded={open}
-                        disabled={!services.length || !!term}
-                        aria-label={
-                          open ? t('折叠服务', 'Collapse Services') : t('展开服务', 'Expand Services')
-                        }
-                        onClick={() => collapse(open ? [...closed, path] : closed.filter((p) => p !== path))}
-                      >
-                        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                      </button>
-                      <button
-                        className={'list-row grow' + (scope === path && !current ? ' selected' : '')}
-                        title={scan?.error || path}
-                        aria-current={scope === path}
-                        onClick={() => select(path)}
-                      >
-                        <GitBranch size={15} className="muted" />
-                        <span className="ellipsis grow">{base(path)}</span>
-                        <small>{scan ? (scan.error ? '!' : services.length) : '…'}</small>
-                      </button>
-                    </div>
-                    {open &&
-                      services.map((s) => (
-                        <button
-                          key={s.id}
-                          className={'list-row tree-leaf' + (current?.id === s.id ? ' selected' : '')}
-                          aria-current={current?.id === s.id}
-                          title={[s.name, s.cwd, detected.get(s.id)?.source].filter(Boolean).join('\n')}
-                          onClick={() => select(path, s)}
-                        >
-                          <Brand kind={s.kind} size={14} />
-                          <span className="ellipsis grow">{s.name}</span>
-                          <StatusDot status={states[s.id]} />
-                        </button>
-                      ))}
-                  </div>
-                </Fragment>
-              )
-            })}
-            {!rows?.length && (
-              <div className="tree-empty orca-empty" role="status">
-                {error ||
-                  (!rows
-                    ? t('正在查找项目…', 'Looking for projects…')
-                    : term
-                      ? t('没有匹配的项目', 'No matching projects')
-                      : t('暂无项目', 'No projects yet'))}
+          <section className="worktree-workspaces" aria-label={t('已选工作空间', 'Selected workspaces')}>
+            {roots.map((root) => (
+              <div className="worktree-workspace" key={root} title={root}>
+                <div className="row">
+                  <FolderOpen size={16} />
+                  <strong className="grow ellipsis">{base(root)}</strong>
+                  <Tool
+                    title={t('更换工作空间', 'Change Workspace') + ' · ' + base(root)}
+                    onClick={() => replace(root)}
+                  >
+                    <ArrowLeftRight />
+                  </Tool>
+                  <Tool
+                    title={t('移除工作空间', 'Remove Workspace') + ' · ' + base(root)}
+                    onClick={() => disconnect(root)}
+                  >
+                    <X />
+                  </Tool>
+                </div>
+                <small className="ellipsis">{homePath(root)}</small>
               </div>
-            )}
+            ))}
+          </section>
+          <div className="tree-list">
+            {groups.map((group) => (
+              <WorkspaceGroup key={group.root} {...props} group={group} />
+            ))}
           </div>
         </>
       )}
@@ -256,16 +209,129 @@ export function OrcaTree({
   )
 }
 
+function WorkspaceGroup({
+  orca: { roots, scans, byPath, detected },
+  group: { root, projects, error },
+  scope,
+  select,
+  states,
+  current,
+}: TreeProps & { group: WorkspaceScan['groups'][number] }) {
+  const [expanded, expand] = useState(true)
+  const [closed, collapse] = useState<string[]>([])
+  const sameName = roots.some((r) => r !== root && base(r) === base(root))
+  return (
+    <section className="worktree-group">
+      <button className="list-row" title={root} aria-expanded={expanded} onClick={() => expand(!expanded)}>
+        {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <span className="grow">
+          <strong className="ellipsis">{base(root)}</strong>
+          {sameName && (
+            <small className="ellipsis">{homePath(root.slice(0, root.lastIndexOf('/')) || '/')}</small>
+          )}
+        </span>
+        <small>{error ? '!' : (projects?.length ?? '…')}</small>
+      </button>
+      {expanded && (
+        <>
+          {projects?.map(({ group, path }, index) => {
+            const services = byPath.get(path) ?? []
+            const open = !closed.includes(path)
+            const scan = scans.get(path)
+            return (
+              <Fragment key={path}>
+                {group && group !== projects[index - 1]?.group && (
+                  <div className="row orca-group">
+                    <Folder size={15} />
+                    <strong className="ellipsis">{group}</strong>
+                  </div>
+                )}
+                <div className={group ? 'orca-branch grouped' : 'orca-branch'}>
+                  <div className="row">
+                    <button
+                      className="triangle"
+                      aria-expanded={open}
+                      disabled={!services.length}
+                      aria-label={
+                        open ? t('折叠服务', 'Collapse Services') : t('展开服务', 'Expand Services')
+                      }
+                      onClick={() => collapse(open ? [...closed, path] : closed.filter((p) => p !== path))}
+                    >
+                      {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    </button>
+                    <button
+                      className={'list-row grow' + (scope === path && !current ? ' selected' : '')}
+                      title={scan?.error || path}
+                      aria-current={scope === path}
+                      onClick={() => select(path)}
+                    >
+                      <GitBranch size={15} className="muted" />
+                      <span className="ellipsis grow">{base(path)}</span>
+                      <small>{scan ? (scan.error ? '!' : services.length) : '…'}</small>
+                    </button>
+                  </div>
+                  {open &&
+                    services.map((s) => (
+                      <button
+                        key={s.id}
+                        className={'list-row tree-leaf' + (current?.id === s.id ? ' selected' : '')}
+                        aria-current={current?.id === s.id}
+                        title={[s.name, s.cwd, detected.get(s.id)?.source].filter(Boolean).join('\n')}
+                        onClick={() => select(path, s)}
+                      >
+                        <Brand kind={s.kind} size={14} />
+                        <span className="ellipsis grow">{s.name}</span>
+                        <StatusDot status={states[s.id]} />
+                      </button>
+                    ))}
+                </div>
+              </Fragment>
+            )
+          })}
+          {!projects?.length && (
+            <div className="worktree-message" role="status">
+              {error ||
+                (!projects
+                  ? t('正在查找工作树…', 'Looking for worktrees…')
+                  : t('未找到工作树', 'No worktrees found'))}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
 export function OrcaOverview({
   orca,
   scope,
-  showProjects,
+  showTree,
   ...actions
-}: Add & { orca: Orca; scope: string; showProjects: () => void }) {
-  if (scope && !orca.scans.has(scope))
+}: Add & Pick<TreeProps, 'orca' | 'scope'> & { showTree?: () => void }) {
+  if (!orca.roots.length)
+    return (
+      <div className="welcome orca-welcome">
+        <GitBranch size={40} />
+        <h1>{t('选择 Worktree 工作空间', 'Select Worktree Folders')}</h1>
+        <p>
+          {t(
+            '选择一个或多个存放工作树的文件夹，自动识别其中的项目和服务。',
+            'Choose one or more folders containing your worktrees to discover projects and services.',
+          )}
+        </p>
+        <button className="btn primary" onClick={orca.choose}>
+          <FolderOpen />
+          {t('选择工作空间…', 'Select Workspace…')}
+        </button>
+      </div>
+    )
+  const hasProjects = !!orca.projects?.length
+  if (scope ? !orca.scans.has(scope) : !hasProjects && orca.groups.some((g) => !g.projects))
     return (
       <div className="center-message" role="status">
-        {t('正在识别运行配置…', 'Scanning configurations…')}
+        {scope
+          ? t('正在识别运行配置…', 'Scanning configurations…')
+          : t('正在查找工作树…', 'Looking for worktrees…')}
       </div>
     )
   if (scope)
@@ -279,28 +345,30 @@ export function OrcaOverview({
         <NewServiceActions {...actions} project />
       </div>
     )
-  const hasProjects = !!orca.projects?.length
   return (
     <div className="welcome orca-welcome">
       <GitBranch size={40} />
-      <h1>{t('Orca 工作空间', 'Orca Workspace')}</h1>
+      <h1>Worktree</h1>
       <p>
-        {orca.error ||
-          (hasProjects
-            ? t('从左侧选择工作树或自动识别的服务。', 'Select a worktree or a detected service on the left.')
-            : t(
-                '项目列表每 5 秒刷新一次，新建的工作树会自动出现。',
-                'New worktrees appear automatically. The project list refreshes every 5 seconds.',
-              ))}
-      </p>
-      <button className="btn primary" onClick={hasProjects ? showProjects : orca.choose}>
-        {hasProjects ? <Search /> : <FolderOpen />}
         {hasProjects
-          ? t('搜索项目', 'Find Project')
-          : orca.root
-            ? t('更换工作空间…', 'Change Workspace…')
-            : t('选择工作空间…', 'Select Workspace…')}
-      </button>
+          ? t('从侧栏选择工作树或服务。', 'Select a worktree or service in the sidebar.')
+          : t(
+              '未找到工作树。请检查工作空间目录，新建的工作树会自动出现。',
+              'No worktrees found. Check the selected folders. New worktrees will appear automatically.',
+            )}
+      </p>
+      {!hasProjects && (
+        <button className="btn" onClick={orca.choose}>
+          <FolderOpen />
+          {t('添加工作空间…', 'Add Workspace…')}
+        </button>
+      )}
+      {showTree && (
+        <button className="btn" onClick={showTree}>
+          <PanelLeftOpen />
+          {t('显示侧栏', 'Show Sidebar')}
+        </button>
+      )}
     </div>
   )
 }
