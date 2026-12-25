@@ -13,6 +13,8 @@ use std::{
 
 const GRACE: Duration = Duration::from_secs(3);
 const MAX_LINES: usize = 3000;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PENDING: usize = 512 * 1024;
 
 fn millis() -> u64 {
     SystemTime::now()
@@ -45,14 +47,180 @@ pub struct Line {
     seq: u64,
     time: u64,
     stream: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub en: Option<String>,
 }
 
+#[derive(Default, Serialize)]
+pub struct LogBatch {
+    lines: Vec<Line>,
+    first: u64,
+    seq: u64,
+    reset: bool,
+}
+
 impl Line {
     fn bytes(&self) -> usize {
         self.text.len() + self.en.as_ref().map_or(0, String::len)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Escape {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+impl Escape {
+    fn next(self, ch: char) -> Self {
+        match (self, ch) {
+            (Self::Osc | Self::OscEsc, '\x07') | (Self::OscEsc, '\\') => Self::Text,
+            (Self::Osc | Self::OscEsc, '\x1b') => Self::OscEsc,
+            (Self::Osc | Self::OscEsc, _) => Self::Osc,
+            (_, '\x1b') => Self::Esc,
+            (Self::Esc, '[') => Self::Csi,
+            (Self::Esc, ']') => Self::Osc,
+            (Self::Csi, ' '..='?') => Self::Csi,
+            _ => Self::Text,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    text: String,
+    utf8_tail: Vec<u8>,
+    escape: Escape,
+    control_start: usize,
+    discarding: bool,
+    redraw: Option<usize>,
+    sgr_prefix: usize,
+    seq: u64,
+    time: u64,
+}
+
+impl Pending {
+    // Decode once so the byte budget includes the UTF-8 cost of replacement
+    // characters. Only an unfinished code point can span two reads.
+    fn read(&mut self, bytes: &[u8], eof: bool, mut emit: impl FnMut(Message)) {
+        let mut joined = std::mem::take(&mut self.utf8_tail);
+        let bytes = if joined.is_empty() {
+            bytes
+        } else {
+            joined.extend_from_slice(bytes);
+            &joined
+        };
+        let mut chunks = bytes.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            for ch in chunk.valid().chars() {
+                self.push(ch, &mut emit);
+            }
+            let invalid = chunk.invalid();
+            if invalid.is_empty() {
+                continue;
+            }
+            if !eof
+                && chunks.peek().is_none()
+                && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
+            {
+                self.utf8_tail.extend_from_slice(invalid);
+            } else {
+                self.push(char::REPLACEMENT_CHARACTER, &mut emit);
+            }
+        }
+    }
+
+    fn push(&mut self, ch: char, emit: &mut impl FnMut(Message)) {
+        if ch == '\n' {
+            emit(self.take_line());
+            return;
+        }
+        if ch == '\r' && self.escape == Escape::Text {
+            self.redraw.get_or_insert(self.text.len());
+            return;
+        }
+        if self.discarding {
+            self.escape = self.escape.next(ch);
+            self.discarding = self.escape != Escape::Text;
+            return;
+        }
+        if self.escape == Escape::Text {
+            // A bare CR or CRLF preserves the last progress frame.
+            if ch == '\t' || !ch.is_ascii_control() {
+                if let Some(end) = self.redraw.take() {
+                    self.overwrite(end);
+                }
+            }
+            self.control_start = self.text.len();
+        }
+        if self.text.len() + ch.len_utf8() > MAX_PENDING {
+            // Move an unfinished CSI/OSC to the next segment intact. A single
+            // oversized control must be consumed through its terminator, so
+            // its payload can never turn into visible text.
+            if self.control_start == 0 {
+                self.text.clear();
+                self.escape = self.escape.next(ch);
+                self.discarding = self.escape != Escape::Text;
+                return;
+            }
+            let tail = self.text.split_off(self.control_start);
+            let escape = self.escape;
+            emit(self.take_line());
+            self.text = tail;
+            self.escape = escape;
+        }
+        self.escape = self.escape.next(ch);
+        self.text.push(ch);
+    }
+
+    fn overwrite(&mut self, end: usize) {
+        // Redrawing erases glyphs, but SGR changes (including resets) still
+        // affect the new frame and subsequent lines. Only scan the latest frame.
+        static SGR: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+        if !self.text[self.sgr_prefix..end].contains('\x1b') {
+            self.text.drain(self.sgr_prefix..end);
+            return;
+        }
+        let frame = self.text.split_off(self.sgr_prefix);
+        let (old, after_cr) = frame.split_at(end - self.sgr_prefix);
+        for code in SGR.find_iter(old).map(|m| m.as_str()) {
+            if matches!(code, "\x1b[m" | "\x1b[0m") {
+                self.text.clear();
+            }
+            if !self.text.ends_with(code) {
+                self.text.push_str(code);
+            }
+        }
+        self.sgr_prefix = self.text.len();
+        self.text.push_str(after_cr);
+    }
+
+    fn take_line(&mut self) -> Message {
+        let mut text = std::mem::take(self).text;
+        // A short final progress frame can still own a 512 KiB allocation.
+        if text.capacity() > text.len() * 2 {
+            text.shrink_to_fit();
+        }
+        text.into()
+    }
+
+    fn snapshot(&self, stream: &'static str) -> Line {
+        Line {
+            seq: self.seq,
+            time: self.time,
+            stream,
+            partial: true,
+            text: self.text.clone(),
+            en: None,
+        }
     }
 }
 
@@ -64,6 +232,8 @@ struct Session {
     exit_message: Option<Message>,
     bytes: usize,
     lines: VecDeque<Line>,
+    pending: HashMap<&'static str, Pending>,
+    evicted_through: u64,
 }
 
 impl Session {
@@ -73,13 +243,77 @@ impl Session {
             seq: self.status.seq,
             time: millis(),
             stream,
+            partial: false,
             text: message.text,
             en: message.en,
         };
         self.bytes += line.bytes();
         self.lines.push_back(line);
-        while self.lines.len() > MAX_LINES || self.bytes > 2 * 1024 * 1024 {
-            self.bytes -= self.lines.pop_front().unwrap().bytes();
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        let pending_bytes: usize = self
+            .pending
+            .values()
+            .map(|p| p.text.len() + p.utf8_tail.len())
+            .sum();
+        while self.lines.len() + self.pending.len() > MAX_LINES
+            || self.bytes + pending_bytes > MAX_BYTES
+        {
+            let removed = self.lines.pop_front().unwrap();
+            self.bytes -= removed.bytes();
+            self.evicted_through = removed.seq;
+        }
+    }
+
+    fn output(&mut self, stream: &'static str, bytes: &[u8], eof: bool) {
+        let mut pending = self.pending.remove(stream).unwrap_or_default();
+        pending.read(bytes, eof, |line| self.log(stream, line));
+        // An oversized control may leave an empty frame. Keep its parser
+        // state and replace any snapshot the webview has already received.
+        if pending.text.is_empty()
+            && pending.utf8_tail.is_empty()
+            && !pending.discarding
+            && pending.seq == 0
+        {
+            return;
+        }
+        if eof {
+            self.log(stream, pending.take_line());
+        } else {
+            self.status.seq += 1;
+            pending.seq = self.status.seq;
+            pending.time = millis();
+            self.pending.insert(stream, pending);
+            self.trim();
+        }
+    }
+
+    fn lines_after(&self, after: u64) -> LogBatch {
+        // Gaps in seq can also be replaced progress snapshots. Only a missed
+        // committed line requires reloading both streams, including older partials.
+        let reset = after < self.evicted_through;
+        let after = if reset { 0 } else { after };
+        let skip = self.lines.partition_point(|line| line.seq <= after);
+        let mut lines: Vec<_> = self.lines.range(skip..).cloned().collect();
+        // Only materialize the current partial lines when a client polls.
+        for (&stream, pending) in &self.pending {
+            if pending.seq > after {
+                let index = lines.partition_point(|line| line.seq < pending.seq);
+                lines.insert(index, pending.snapshot(stream));
+            }
+        }
+        // The webview must evict the same committed lines as the byte-limited buffer.
+        let first = self
+            .lines
+            .front()
+            .map_or(self.status.seq + 1, |line| line.seq);
+        LogBatch {
+            lines,
+            first,
+            seq: self.status.seq,
+            reset,
         }
     }
 }
@@ -212,19 +446,25 @@ impl Runner {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn lines(&self, id: &str, after: u64) -> Vec<Line> {
+        self.logs(id, after).lines
+    }
+
+    pub fn logs(&self, id: &str, after: u64) -> LogBatch {
         let db = self.lock();
         let Some(session) = db.sessions.get(id) else {
-            return vec![];
+            return LogBatch::default();
         };
-        let skip = after.saturating_sub(session.status.seq - session.lines.len() as u64) as usize;
-        session.lines.iter().skip(skip).cloned().collect()
+        session.lines_after(after)
     }
 
     pub fn clear(&self, id: &str) -> u64 {
         if let Some(s) = self.lock().sessions.get_mut(id) {
             s.lines.clear();
+            s.pending.clear();
             s.bytes = 0;
+            s.evicted_through = s.status.seq;
             return s.status.seq;
         }
         0
@@ -391,6 +631,10 @@ impl Runner {
         }
         let mut db = self.lock();
         let session = db.sessions.get_mut(id).unwrap();
+        // A descendant can keep a pipe open past the drain timeout.
+        for stream in ["out", "err"] {
+            session.output(stream, &[], true);
+        }
         session.status.pid = None;
         let exit = result.map_err(|e| e.to_string())?;
         if !building || !exit.success() || session.stop_at.is_some() {
@@ -422,44 +666,20 @@ impl Runner {
         let (runner, id) = (self.clone(), id.to_owned());
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            let mut line = Vec::new();
-            let mut cr = false;
             loop {
                 let n = match source.read(&mut buf) {
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => 0,
                 };
-                let mut lines = vec![];
-                for b in &buf[..n] {
-                    if *b == b'\n' && cr {
-                        cr = false;
-                        continue;
-                    }
-                    cr = *b == b'\r';
-                    if cr || *b == b'\n' || line.len() >= 16384 {
-                        lines.push(String::from_utf8_lossy(&line).into_owned());
-                        line.clear();
-                    }
-                    if !cr && *b != b'\n' {
-                        line.push(*b);
-                    }
+                let mut db = runner.lock();
+                let Some(s) = db.sessions.get_mut(&id) else {
+                    break;
+                };
+                if s.status.pid != Some(pid) {
+                    break;
                 }
-                if n == 0 && !line.is_empty() {
-                    lines.push(String::from_utf8_lossy(&line).into_owned());
-                }
-                if !lines.is_empty() {
-                    let mut db = runner.lock();
-                    let Some(s) = db.sessions.get_mut(&id) else {
-                        break;
-                    };
-                    if s.status.pid != Some(pid) {
-                        break;
-                    }
-                    for text in lines {
-                        s.log(stream, text.into());
-                    }
-                }
+                s.output(stream, &buf[..n], n == 0);
                 if n == 0 {
                     break;
                 }
@@ -562,6 +782,18 @@ impl Runner {
             s.status.cpu = u.cpu;
             s.status.rss = u.rss;
             if s.status.phase == "running" {
+                if !u.tcp.is_empty() && u.tcp != s.status.ports {
+                    let ports = u
+                        .tcp
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    s.log(
+                        "system",
+                        tr!("正在监听 TCP 端口 {ports}", "Listening on TCP {ports}"),
+                    );
+                }
                 s.status.ports = u.tcp;
                 s.status.udp = u.udp;
                 if !s.status.ports.is_empty() || !s.status.udp.is_empty() {
@@ -571,5 +803,189 @@ impl Runner {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_and_partial_output_are_isolated_by_pipe() {
+        let mut s = Session::default();
+        s.output("out", b"10%\r", false);
+        let first = s.lines_after(0).lines;
+        assert_eq!(first[0].text, "10%");
+        assert!(first[0].partial);
+        s.output("err", b"warning", false);
+        s.output("out", b"40%\r100%\r", false);
+        let next = s.lines_after(first[0].seq).lines;
+        assert_eq!(next[0].text, "warning");
+        assert_eq!(next[1].text, "100%");
+        s.output("out", b"\n\n\tat example.Main\n", false);
+        s.output("err", b"!", true);
+        let lines = s.lines_after(next[1].seq).lines;
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["100%", "", "\tat example.Main", "warning!"]
+        );
+        assert!(lines.iter().all(|l| !l.partial));
+        assert_eq!(s.lines_after(0).lines.len(), 4);
+    }
+
+    #[test]
+    fn carriage_return_waits_for_visible_output_across_reads() {
+        let mut s = Session::default();
+        s.output("out", b"100%\r\x1b[", false);
+        assert_eq!(s.lines_after(0).lines[0].text, "100%\x1b[");
+        s.output("out", b"0m\nold\r\x1b[3", false);
+        s.output("out", b"2mnew\r\x1b]8;;url\x1b", false);
+        s.output("out", b"\\\x1b[0m", true);
+        let lines = s.lines_after(0).lines;
+        assert_eq!(lines[0].text, "100%\x1b[0m");
+        assert_eq!(lines[1].text, "\x1b[32mnew\x1b]8;;url\x1b\\\x1b[0m");
+        assert!(lines.iter().all(|line| !line.partial));
+    }
+
+    #[test]
+    fn redraw_preserves_sgr_and_resets_without_replaying_old_frames() {
+        let mut s = Session::default();
+        s.output("out", b"\x1b[31mred\n\x1b[0m10%\r", false);
+        let first = s.lines_after(0);
+        assert_eq!(first.lines[1].text, "\x1b[0m10%");
+        s.output("out", b"100%\nnormal\n\x1b[32m10%\r\x1b[", false);
+        s.output("out", b"1m20%\r30%\r40%\n", true);
+        let next = s.lines_after(first.seq);
+        assert_eq!(next.lines[0].text, "\x1b[0m100%");
+        assert_eq!(next.lines[1].text, "normal");
+        assert_eq!(next.lines[2].text, "\x1b[32m\x1b[1m40%");
+
+        for _ in 0..1000 {
+            s.output("err", b"\x1b[31mwork\x1b[0m\r", false);
+        }
+        s.output("err", b"done\n", true);
+        assert_eq!(s.lines_after(next.seq).lines[0].text, "\x1b[0mdone");
+    }
+
+    #[test]
+    fn long_lines_never_split_control_sequences() {
+        for control in [
+            "\x1b[38;5;196m",
+            "\x1b]8;;https://example.com/目标\x1b\\",
+            "\x1b]title\x07",
+        ] {
+            let mut s = Session::default();
+            let prefix = "x".repeat(MAX_PENDING - 2);
+            s.output("out", prefix.as_bytes(), false);
+            for byte in control.bytes() {
+                s.output("out", &[byte], false);
+            }
+            s.output("out", b"label\n", true);
+            let batch = s.lines_after(0);
+            assert_eq!(batch.lines.len(), 2);
+            assert_eq!(batch.lines[0].text, prefix);
+            assert_eq!(batch.lines[1].text, format!("{control}label"));
+        }
+    }
+
+    #[test]
+    fn oversized_control_is_discarded_until_the_terminator() {
+        let mut s = Session::default();
+        s.output("out", b"before\x1b]8;;", false);
+        s.output("out", &vec![b'x'; MAX_PENDING + 100], false);
+        s.output("out", b"hidden\x1b", false);
+        s.output("out", b"\\after\n", true);
+        let batch = s.lines_after(0);
+        assert_eq!(batch.lines[0].text, "before");
+        assert_eq!(batch.lines[1].text, "after");
+        assert!(batch
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("hidden") && !line.text.contains('x')));
+    }
+
+    #[test]
+    fn invalid_utf8_is_charged_at_its_displayed_size_on_both_pipes() {
+        let mut s = Session::default();
+        s.output("out", b"\xff\xe4\xb8", false);
+        assert_eq!(s.lines_after(0).lines[0].text, "\u{fffd}");
+        s.output("out", b"\xad\n", false);
+        assert_eq!(s.lines_after(0).lines[0].text, "\u{fffd}中");
+        let bytes = vec![0xff; MAX_PENDING];
+        for stream in ["out", "err"] {
+            for chunk in bytes.chunks(8192) {
+                s.output(stream, chunk, false);
+            }
+        }
+        let batch = s.lines_after(0);
+        assert!(batch.reset);
+        assert_eq!(batch.lines.iter().filter(|l| l.partial).count(), 2);
+        assert!(batch.lines.iter().all(|l| l.bytes() <= MAX_PENDING));
+        assert!(batch.lines.iter().map(Line::bytes).sum::<usize>() <= MAX_BYTES);
+        s.output("err", b"\xe4\xb8", true);
+        let last = s.lines_after(batch.seq);
+        assert!(last.lines[0].text.ends_with('\u{fffd}'));
+        assert!(!last.lines[0].partial);
+    }
+
+    #[test]
+    fn resync_only_when_a_committed_line_was_missed() {
+        let mut s = Session::default();
+        s.output("out", b"10%", false);
+        let cursor = s.lines_after(0).seq;
+        s.output("out", b"\r20%", false);
+        s.output("out", b"\r30%", false);
+        assert!(!s.lines_after(cursor).reset);
+        s.output("out", b"\r100%\n", false);
+        let completed = s.status.seq;
+        s.output("err", &vec![b'\n'; MAX_LINES], false);
+        assert!(!s.lines_after(completed).reset);
+        let batch = s.lines_after(cursor);
+        assert!(batch.reset);
+        assert_eq!(batch.lines.len(), MAX_LINES);
+        assert!(batch.lines.iter().all(|l| l.stream == "err"));
+        assert_eq!(batch.seq, completed + MAX_LINES as u64);
+    }
+
+    #[test]
+    fn byte_eviction_resends_an_unchanged_partial_on_the_other_pipe() {
+        let mut s = Session::default();
+        s.output("err", b"pending", false);
+        s.output("out", b"\x1b[31mred\n", false);
+        let cursor = s.status.seq;
+        s.output("out", b"\x1b[0m\n", false);
+        for _ in 0..4 {
+            s.output("out", &vec![b'x'; MAX_PENDING], true);
+        }
+        let batch = s.lines_after(cursor);
+        assert!(batch.reset);
+        assert_eq!(batch.lines[0].text, "pending");
+        assert!(batch.lines[0].partial);
+        assert!(batch.lines[0].seq < batch.first);
+        assert!(!s.lines_after(batch.seq).reset);
+        assert!(s.lines_after(batch.seq).lines.is_empty());
+    }
+
+    #[test]
+    fn split_utf8_long_lines_and_eviction() {
+        let mut s = Session::default();
+        s.output("out", b"\x1b[36m\xe4\xb8", false);
+        assert_eq!(s.lines_after(0).lines[0].text, "\x1b[36m");
+        s.output("out", b"\xad\x1b[0m\n", false);
+        assert_eq!(s.lines_after(0).lines[0].text, "\x1b[36m中\x1b[0m");
+        let text = format!("{}中文", "a".repeat(MAX_PENDING - 1));
+        s.output("out", text.as_bytes(), true);
+        let lines = s.lines_after(0).lines;
+        assert_eq!(lines[1].text.clone() + &lines[2].text, text);
+        let start = s.status.seq;
+        s.output("out", &vec![b'\n'; MAX_LINES + 10], false);
+        let batch = s.lines_after(start);
+        assert_eq!(batch.lines.len(), MAX_LINES);
+        assert_eq!(batch.first, start + 11);
+        for _ in 0..5 {
+            s.output("err", &vec![b'a'; MAX_PENDING], true);
+        }
+        assert_eq!(s.bytes, MAX_BYTES);
+        assert_eq!(s.lines.len(), 4);
     }
 }

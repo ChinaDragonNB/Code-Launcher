@@ -15,7 +15,7 @@ mod tests;
 mod workspaces;
 
 use config::{Result, Service};
-use runner::{Line, Runner, Status};
+use runner::{LogBatch, Runner, Status};
 use std::{collections::HashMap, fs, path::PathBuf, thread, time::Duration};
 use subscription::Subscription;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
@@ -56,9 +56,13 @@ fn save(runner: Runner, configs: Vec<Service>) -> Result<()> {
 }
 
 #[tauri::command]
-fn preview(runner: Runner, mut service: Service) -> Result<locale::Message> {
-    runner.defaults().apply(&mut service);
-    service.preview()
+async fn preview(runner: Runner, mut service: Service) -> Result<locale::Message> {
+    tauri::async_runtime::spawn_blocking(move || {
+        runner.defaults().apply(&mut service);
+        service.preview()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -98,8 +102,8 @@ fn statuses(runner: Runner) -> HashMap<String, Status> {
 }
 
 #[tauri::command]
-fn logs(runner: Runner, id: String, after: u64) -> Vec<Line> {
-    runner.lines(&id, after)
+fn logs(runner: Runner, id: String, after: u64) -> LogBatch {
+    runner.logs(&id, after)
 }
 
 #[tauri::command]

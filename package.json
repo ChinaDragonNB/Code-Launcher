@@ -12,6 +12,7 @@
     "app": "tauri dev",
     "package": "./packaging/build-mac.sh",
     "package:app": "tauri build --bundles app",
+    "test:console": "node --experimental-strip-types --test tests/consoleLog.test.mjs",
     "test:packaging": "node --test packaging/build.test.mjs"
   },
   "dependencies": {

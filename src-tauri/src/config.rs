@@ -128,6 +128,13 @@ pub enum Preparation {
     Java(usize),
 }
 
+#[derive(PartialEq)]
+enum EnvFiles {
+    Skip,
+    Preview,
+    Required,
+}
+
 pub struct Plan {
     pub preparation: Preparation,
     pub cwd: PathBuf,
@@ -267,7 +274,13 @@ impl Service {
     }
 
     pub fn preview(&self) -> Result<Message> {
-        let mut plan = self.plan(false)?;
+        // Only direct Spring launches derive a command-line argument from .env.
+        let files = if self.kind == "spring" && self.mode == "direct" {
+            EnvFiles::Preview
+        } else {
+            EnvFiles::Skip
+        };
+        let mut plan = self.make_plan(files)?;
         let text = plan.display();
         // Translate only the slots that the build step will fill, never user arguments.
         match &mut plan.preparation {
@@ -287,6 +300,14 @@ impl Service {
     }
 
     pub fn plan(&self, read_files: bool) -> Result<Plan> {
+        self.make_plan(if read_files {
+            EnvFiles::Required
+        } else {
+            EnvFiles::Skip
+        })
+    }
+
+    fn make_plan(&self, files: EnvFiles) -> Result<Plan> {
         if self.name.trim().is_empty() {
             return Err(tr!("请填写服务名称", "Enter a service name."));
         }
@@ -302,7 +323,7 @@ impl Service {
             ));
         }
         let mut vars = Env::new();
-        if read_files {
+        if files != EnvFiles::Skip {
             for path in self
                 .env_file
                 .lines()
@@ -310,14 +331,25 @@ impl Service {
                 .filter(|p| !p.is_empty())
             {
                 let file = cwd.join(expand(path));
-                let contents = fs::read_to_string(&file).map_err(|e| {
-                    tr!(
-                        "读取 {} 失败 ({e})",
-                        "Could not read {} ({e})",
-                        file.display()
-                    )
-                })?;
-                vars.extend(variables(&contents)?);
+                // Preview also runs while editing and saving an unfinished path.
+                // Keep missing files editable and never try to preview a pipe.
+                if files == EnvFiles::Preview && !file.is_file() {
+                    continue;
+                }
+                let values = fs::read_to_string(&file)
+                    .map_err(|e| {
+                        tr!(
+                            "读取 {} 失败 ({e})",
+                            "Could not read {} ({e})",
+                            file.display()
+                        )
+                    })
+                    .and_then(|contents| variables(&contents));
+                match values {
+                    Ok(values) => vars.extend(values),
+                    Err(_) if files == EnvFiles::Preview => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
         vars.extend(variables(&self.env)?);
@@ -341,6 +373,28 @@ impl Service {
             )
         {
             vars.insert("JAVA_HOME".into(), expand(runtime).to_string_lossy().into());
+        }
+        // Pipe capture disables Spring Boot's terminal detection. Match IDEA's
+        // default while respecting explicit VM, application and environment settings.
+        let spring_color = self.kind == "spring"
+            && !vars.contains_key("NO_COLOR")
+            && env::var_os("NO_COLOR").is_none()
+            && !vars.contains_key("SPRING_OUTPUT_ANSI_ENABLED")
+            && env::var_os("SPRING_OUTPUT_ANSI_ENABLED").is_none()
+            && !opts.contains("-Dspring.output.ansi.enabled=")
+            && !args
+                .iter()
+                .any(|arg| arg.starts_with("--spring.output.ansi.enabled="))
+            && !["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"]
+                .iter()
+                .any(|key| {
+                    vars.get(*key)
+                        .cloned()
+                        .or_else(|| env::var(key).ok())
+                        .is_some_and(|value| value.contains("-Dspring.output.ansi.enabled="))
+                });
+        if spring_color && self.mode != "direct" {
+            vars.insert("SPRING_OUTPUT_ANSI_ENABLED".into(), "always".into());
         }
         match self.kind.as_str() {
             "node" => {
@@ -374,6 +428,9 @@ impl Service {
                 argv.extend(words(opts)?);
                 if !self.profile.trim().is_empty() {
                     argv.push(format!("-Dspring.profiles.active={}", self.profile.trim()));
+                }
+                if spring_color {
+                    argv.push("-Dspring.output.ansi.enabled=always".into());
                 }
                 argv.push("-cp".into());
                 preparation = Preparation::Java(argv.len());

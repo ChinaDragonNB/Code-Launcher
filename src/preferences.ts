@@ -16,7 +16,7 @@ export const standard = {
   showPath: false,
   tint: true,
   menuIcons: true,
-  clock: true,
+  clock: false,
   metrics: true,
 }
 export type Preferences = typeof standard

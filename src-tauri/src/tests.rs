@@ -18,7 +18,7 @@ fn import_idea_and_nested_scripts() {
     <configuration name="Portal" type="SpringBootApplicationConfigurationType">
     <option name="SPRING_BOOT_MAIN_CLASS" value="com.demo.App"/>
     <option name="ACTIVE_PROFILES" value="local"/>
-    <envs><env name="A" value="x&amp;y"/></envs></configuration>
+    <envs><env name="A" value="x&amp;y"/><env name="NO_COLOR" value="1"/></envs></configuration>
     <configuration name="web" type="js.build_tools.npm"><package-json value="$PROJECT_DIR$/front end/package.json"/>
     <command value="run"/><scripts><script value="dev"/></scripts></configuration>
     </component></project>"#).unwrap();
@@ -29,6 +29,7 @@ fn import_idea_and_nested_scripts() {
     assert_eq!(scan.entries[1].service.tool, "pnpm");
     assert_eq!(scan.entries[2].service.target, "start");
     let mut spec = scan.entries[0].service.clone();
+    assert_eq!(spec.plan(true).unwrap().vars["NO_COLOR"], "1");
     assert_eq!(
         spec.plan(true).unwrap().argv,
         [
@@ -50,6 +51,86 @@ fn import_idea_and_nested_scripts() {
         .contains(&"-Dspring-boot.run.profiles=local".to_string()));
     assert_eq!(scan.entries[1].service.target, "dev");
     assert_eq!(scan.entries[2].service.tool, "pnpm");
+}
+
+#[test]
+fn spring_console_color_respects_launch_overrides() {
+    // Exercise the real inherited environment without modifying other parallel tests.
+    if std::env::var_os("CODE_LAUNCHER_TEST_COLOR").is_none() {
+        for no_color in [false, true] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "tests::spring_console_color_respects_launch_overrides",
+                ])
+                .env("CODE_LAUNCHER_TEST_COLOR", "1")
+                .env_remove("NO_COLOR")
+                .env_remove("SPRING_OUTPUT_ANSI_ENABLED")
+                .env_remove("JAVA_TOOL_OPTIONS")
+                .env_remove("JDK_JAVA_OPTIONS")
+                .env_remove("_JAVA_OPTIONS");
+            if no_color {
+                child.env("NO_COLOR", "1");
+            }
+            assert!(child.status().unwrap().success());
+        }
+        return;
+    }
+    let temp = tempdir().unwrap();
+    let mut s = Service::new("spring", "demo", temp.path(), "demo.App");
+    let flag = "-Dspring.output.ansi.enabled=always";
+    let color = std::env::var_os("NO_COLOR").is_none();
+    assert_eq!(s.plan(true).unwrap().argv.iter().any(|v| v == flag), color);
+    assert_eq!(s.preview().unwrap().text.contains(flag), color);
+    s.options = "-Dspring.output.ansi.enabled=never".into();
+    let argv = s.plan(true).unwrap().argv;
+    assert!(argv.contains(&s.options));
+    assert!(!argv.iter().any(|v| v == flag));
+    s.options.clear();
+    s.args = "--spring.output.ansi.enabled=detect".into();
+    assert!(!s.plan(true).unwrap().argv.iter().any(|v| v == flag));
+    s.args.clear();
+    s.mode = "plugin".into();
+    for tool in ["gradle", "maven"] {
+        s.tool = tool.into();
+        assert_eq!(
+            s.plan(true)
+                .unwrap()
+                .vars
+                .get("SPRING_OUTPUT_ANSI_ENABLED")
+                .map(String::as_str),
+            color.then_some("always")
+        );
+    }
+    fs::write(temp.path().join(".env"), "SPRING_OUTPUT_ANSI_ENABLED=never").unwrap();
+    s.env_file = ".env".into();
+    assert_eq!(
+        s.plan(true).unwrap().vars["SPRING_OUTPUT_ANSI_ENABLED"],
+        "never"
+    );
+    s.mode = "direct".into();
+    for contents in [
+        "SPRING_OUTPUT_ANSI_ENABLED=never",
+        "NO_COLOR=1",
+        "JAVA_TOOL_OPTIONS=-Dspring.output.ansi.enabled=detect",
+    ] {
+        fs::write(temp.path().join(".env"), contents).unwrap();
+        let preview = s.preview().unwrap();
+        assert_eq!(preview.text, s.plan(true).unwrap().display());
+        assert!(!preview.text.contains(flag));
+        assert!(!preview.get(true).contains(flag));
+    }
+    fs::write(temp.path().join(".env"), "PRIVATE=not-for-display").unwrap();
+    let preview = s.preview().unwrap();
+    assert_eq!(preview.text.contains(flag), color);
+    assert!(!preview.text.contains("not-for-display"));
+    s.env_file = "missing.env".into();
+    assert!(s.preview().is_ok());
+    assert!(s.plan(true).is_err());
+    s.env_file.clear();
+    s.kind = "java".into();
+    assert!(!s.plan(true).unwrap().argv.iter().any(|v| v == flag));
 }
 
 #[test]
@@ -263,6 +344,11 @@ fn sample_services() {
     let scan = discover::scan(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples")).unwrap();
     let mut services: Vec<_> = scan.entries.into_iter().map(|c| c.service).collect();
     let spring = services.iter_mut().find(|s| s.kind == "spring").unwrap();
+    spring.profile = "dev".into();
+    // This integration test needs colored application output even on NO_COLOR hosts.
+    if std::env::var_os("NO_COLOR").is_some() {
+        spring.options = "-Dspring.output.ansi.enabled=always".into();
+    }
     spring.args = "--server.port=0".into();
     assert_eq!(services.len(), 5);
     run.save(services.clone()).unwrap();
@@ -287,7 +373,16 @@ fn sample_services() {
             .iter()
             .any(|l| l.en.as_ref().is_some_and(|s| s.starts_with(prefix))));
     }
-    assert!(logs.iter().any(|l| l.text.starts_with("java -cp ")));
+    assert!(logs
+        .iter()
+        .any(|l| l.text.starts_with("java ") && l.text.contains(" -cp ")));
+    assert!(logs
+        .iter()
+        .any(|l| l.text.contains("profile is active: \"dev\"") && l.text.contains("\x1b[")));
+    let port = run.statuses()[&java.id].ports[0];
+    assert!(logs
+        .iter()
+        .any(|l| l.text.contains(&format!("TCP 端口 {port}"))));
     let go = services.iter().find(|s| s.kind == "go").unwrap();
     assert!(run
         .lines(&go.id, 0)
