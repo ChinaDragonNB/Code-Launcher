@@ -6,19 +6,30 @@ import type { Item } from './ui'
 import './workspaces.css'
 
 export type Space = {
+  home: string
   id: string
   name: string
   current: boolean
   open: boolean
   services: number | null
   running: number
+  hasRunning: boolean
 }
 type Target = { type: 'open'; id: string; name: string }
 export type SpacePrompt = Target | { type: 'create' | 'rename' | 'delete' }
 type Change = Target | { type: 'create' | 'rename'; name: string } | { type: 'delete' }
 type Mode = 'new' | 'current'
 export const selectionKey = (id: string) => (id === 'default' ? 'activeId' : 'activeId.' + id)
-export const listSpaces = () => request<Space[]>('workspace_list')
+export const orcaKey = (id: string) => 'orcaRoot.' + id
+export function listSpaces() {
+  const prefix = orcaKey('')
+  const orcaRoots = Object.fromEntries(
+    Object.keys(localStorage)
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => [key.slice(prefix.length), localStorage.getItem(key)]),
+  )
+  return request<Space[]>('workspace_list', { orcaRoots })
+}
 export const preferredMode = (): Mode | null => {
   const mode = localStorage.workspaceOpenMode
   return mode === 'new' || mode === 'current' ? mode : null
@@ -110,7 +121,10 @@ export function spaceMenu(
 
 export async function changeSpace(workspaceId: string, action: Change, mode: Mode = 'current') {
   await request('change_workspace', { workspaceId, action, newWindow: mode === 'new' })
-  if (action.type === 'delete') localStorage.removeItem(selectionKey(workspaceId))
+  if (action.type === 'delete') {
+    localStorage.removeItem(selectionKey(workspaceId))
+    localStorage.removeItem(orcaKey(workspaceId))
+  }
 }
 
 export function WorkspaceDialog({
@@ -229,11 +243,11 @@ export function WorkspaceDialog({
                 {t('将移除该空间的全部 ', 'This removes all ')}
                 {count}
                 {t(
-                  ' 个服务配置和日志，无法撤销。项目文件和全局设置会保留。',
-                  ' service configurations and their logs. This cannot be undone. Project files and global settings are kept.',
+                  ' 个服务配置（含 Orca）和日志，无法撤销。项目文件和全局设置会保留。',
+                  ' service configurations (including Orca) and their logs. This cannot be undone. Project files and global settings are kept.',
                 )}
               </p>
-              {current.running > 0 && (
+              {current.hasRunning && (
                 <p className="red">
                   {t('请先停止该工作空间的所有服务。', 'Stop all services in this workspace first.')}
                 </p>
@@ -287,7 +301,7 @@ export function WorkspaceDialog({
               disabled={
                 busy ||
                 (removing
-                  ? current.running > 0
+                  ? current.hasRunning
                   : !target && (!name.trim() || (!creating && name.trim() === current.name)))
               }
             >

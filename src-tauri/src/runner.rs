@@ -1,4 +1,4 @@
-use crate::config::{self, Result, Service};
+use crate::config::{self, Result, Service, Worktree};
 use crate::locale::Message;
 use crate::{config::Plan, platform, sdk::Defaults};
 use serde::Serialize;
@@ -87,8 +87,29 @@ impl Session {
 #[derive(Default)]
 struct Inner {
     configs: Vec<Service>,
+    // Bind pre-integration imports on first sight, without writing the
+    // configuration file in the background. Persist on the next user save.
+    observed: HashMap<String, Worktree>,
     sessions: HashMap<String, Session>,
     quitting: bool,
+}
+
+impl Inner {
+    fn bound(&self, service: &Service) -> Service {
+        let mut service = service.clone();
+        if service.worktree.is_none() {
+            service.worktree = self.observed.get(&service.id).cloned();
+        }
+        service
+    }
+
+    fn service(&self, id: &str) -> Result<Service> {
+        self.configs
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| self.bound(s))
+            .ok_or_else(|| tr!("找不到服务", "Service not found."))
+    }
 }
 
 #[derive(Clone)]
@@ -137,13 +158,53 @@ impl Runner {
     }
 
     pub fn list(&self) -> Vec<Service> {
-        self.lock().configs.clone()
+        let db = self.lock();
+        db.configs.iter().map(|c| db.bound(c)).collect()
     }
 
-    pub fn service_counts(&self) -> (usize, usize) {
+    pub fn observe_worktrees(
+        &self,
+        projects: &[crate::orca::Project],
+    ) -> HashMap<String, Worktree> {
+        let mut db = self.lock();
+        let Inner {
+            configs, observed, ..
+        } = &mut *db;
+        for service in configs {
+            if service.worktree.is_some() || observed.contains_key(&service.id) {
+                continue;
+            }
+            let cwd = crate::orca::working_directory(&service.cwd);
+            if let Some(tree) = projects.iter().find(|p| cwd.starts_with(&p.path)) {
+                observed.insert(service.id.clone(), tree.binding());
+            }
+        }
+        observed.clone()
+    }
+
+    pub fn service_counts(&self, orca_root: Option<&std::path::Path>) -> (usize, usize, bool) {
         let db = self.lock();
-        let active = db.sessions.values().filter(|s| s.status.active).count();
-        (db.configs.len(), active)
+        let mut total = 0;
+        let mut running = 0;
+        for service in &db.configs {
+            if crate::orca::is_service(&service.id, &service.cwd, orca_root) {
+                continue;
+            }
+            total += 1;
+            if db
+                .sessions
+                .get(&service.id)
+                .is_some_and(|s| s.status.active)
+            {
+                running += 1;
+            }
+        }
+        // Workspace deletion must still be blocked by active Orca processes.
+        (
+            total,
+            running,
+            db.sessions.values().any(|s| s.status.active),
+        )
     }
 
     pub fn retire_if_idle(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -165,29 +226,41 @@ impl Runner {
         Ok(())
     }
 
-    pub fn save(&self, configs: Vec<Service>) -> Result<()> {
+    pub fn save(&self, mut configs: Vec<Service>) -> Result<()> {
         let mut state = self.lock();
         if state.quitting {
             return Err(tr!("工作空间已关闭", "This workspace is closed."));
         }
         let mut ids = HashSet::new();
-        for c in &configs {
-            if c.id.is_empty() || !ids.insert(c.id.as_str()) {
+        for c in &mut configs {
+            if c.id.is_empty() || !ids.insert(c.id.clone()) {
                 return Err(tr!(
                     "配置 ID 重复或为空",
                     "Configuration IDs must be unique and nonempty."
                 ));
             }
-            if !state.configs.contains(c) {
-                c.plan(false)?;
+            if let Some(previous) = state
+                .configs
+                .iter()
+                .find(|old| old.id == c.id && old.cwd == c.cwd)
+            {
+                // A pending edit can predate the first project poll.
+                let previous = state.bound(previous);
+                if previous.worktree.is_some() {
+                    c.worktree.clone_from(&previous.worktree);
+                }
+                if previous == *c {
+                    continue;
+                }
             }
+            c.plan(false)?;
         }
         for current in &state.configs {
             if state
                 .sessions
                 .get(&current.id)
                 .is_some_and(|s| s.status.active)
-                && !configs.contains(current)
+                && !configs.contains(&state.bound(current))
             {
                 return Err(tr!("请先停止 {}", "Stop {} first.", current.name));
             }
@@ -200,6 +273,7 @@ impl Runner {
         }
         config::store(&self.file, &configs)?;
         state.sessions.retain(|id, _| ids.contains(id.as_str()));
+        state.observed.clear();
         state.configs = configs;
         Ok(())
     }
@@ -245,17 +319,29 @@ impl Runner {
         self.launch(id, false)
     }
 
+    pub fn check_control(&self, id: &str, scope: Option<&Worktree>) -> Result<()> {
+        let service = self.lock().service(id)?;
+        if scope.is_some() && scope != service.worktree.as_ref() {
+            return Err(tr!(
+                "服务不属于当前工作树",
+                "The service belongs to another worktree."
+            ));
+        }
+        if let Some(tree) = service.worktree {
+            tree.check()?;
+        }
+        Ok(())
+    }
+
     pub fn launch(&self, id: &str, rebuild: bool) -> Result<()> {
         let mut db = self.lock();
         if db.quitting {
             return Err(tr!("正在退出", "Code Launcher is quitting."));
         }
-        let mut service = db
-            .configs
-            .iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| tr!("找不到服务", "Service not found."))?
-            .clone();
+        let mut service = db.service(id)?;
+        if let Some(tree) = &service.worktree {
+            tree.check()?;
+        }
         let defaults = self.defaults();
         let session = db.sessions.entry(id.into()).or_default();
         if session.status.active {
@@ -334,6 +420,9 @@ impl Runner {
     fn stage(&self, service: &Service, plan: &Plan, building: bool) -> Result<()> {
         let id = &service.id;
         let mut command = plan.command(platform::login_env())?;
+        if let Some(tree) = &service.worktree {
+            tree.check()?;
+        }
         let mut db = self.lock();
         let session = db.sessions.get_mut(id).unwrap();
         if session.stop_at.is_some() {

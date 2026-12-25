@@ -12,7 +12,8 @@
     "app": "tauri dev",
     "package": "./packaging/build-mac.sh",
     "package:app": "tauri build --bundles app",
-    "test:packaging": "node --test packaging/build.test.mjs"
+    "test:packaging": "node --test packaging/build.test.mjs",
+    "test:orca": "node --experimental-strip-types --test tests/orcaScan.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.3.1",

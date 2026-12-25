@@ -6,6 +6,7 @@ mod config;
 mod discover;
 mod idea;
 mod launch;
+mod orca;
 mod platform;
 mod runner;
 mod sdk;
@@ -51,8 +52,9 @@ fn list(runner: Runner) -> Vec<Service> {
 }
 
 #[tauri::command]
-fn save(runner: Runner, configs: Vec<Service>) -> Result<()> {
-    runner.save(configs)
+fn save(runner: Runner, configs: Vec<Service>) -> Result<Vec<Service>> {
+    runner.save(configs)?;
+    Ok(runner.list())
 }
 
 #[tauri::command]
@@ -62,8 +64,38 @@ fn preview(runner: Runner, mut service: Service) -> Result<locale::Message> {
 }
 
 #[tauri::command]
-async fn inspect(cwd: String) -> Result<discover::Scan> {
-    tauri::async_runtime::spawn_blocking(move || discover::scan(&cwd))
+async fn inspect(cwd: String, root_only: Option<bool>) -> Result<discover::Scan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if root_only == Some(true) {
+            orca::inspect(&cwd)
+        } else {
+            discover::scan(&cwd)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(serde::Serialize)]
+struct OrcaProjects {
+    projects: Vec<orca::Project>,
+    bindings: HashMap<String, config::Worktree>,
+}
+
+#[tauri::command]
+async fn orca_projects(runner: Runner, cwd: String) -> Result<OrcaProjects> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let projects = orca::projects(&cwd)?;
+        let bindings = runner.observe_worktrees(&projects);
+        Ok(OrcaProjects { projects, bindings })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn orca_services(runner: Runner, cwd: String) -> Result<Vec<orca::Detected>> {
+    tauri::async_runtime::spawn_blocking(move || orca::services(&cwd, runner.list()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -108,22 +140,35 @@ fn clear(runner: Runner, id: String) -> u64 {
 }
 
 #[tauri::command]
-async fn control(app: AppHandle, runner: Runner, id: String, action: String) -> Result<()> {
+async fn control(
+    app: AppHandle,
+    runner: Runner,
+    id: String,
+    action: String,
+    worktree: Option<config::Worktree>,
+) -> Result<()> {
     let r = runner;
-    tauri::async_runtime::spawn_blocking(move || match action.as_str() {
-        "start" | "rebuild" => app
-            .state::<Subscription>()
-            .while_active(|| r.launch(&id, action == "rebuild")),
-        "stop" => {
-            r.stop(&id);
-            Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        // A project-scoped action can arrive after replacement but before
+        // the next poll. Explicit Stop in Running Services stays available.
+        if worktree.is_some() || action == "restart" {
+            r.check_control(&id, worktree.as_ref())?;
         }
-        "restart" => {
-            r.stop(&id);
-            r.wait_stopped(&id)?;
-            app.state::<Subscription>().while_active(|| r.start(&id))
+        match action.as_str() {
+            "start" | "rebuild" => app
+                .state::<Subscription>()
+                .while_active(|| r.launch(&id, action == "rebuild")),
+            "stop" => {
+                r.stop(&id);
+                Ok(())
+            }
+            "restart" => {
+                r.stop(&id);
+                r.wait_stopped(&id)?;
+                app.state::<Subscription>().while_active(|| r.start(&id))
+            }
+            _ => Err(tr!("未知操作", "Unknown action.")),
         }
-        _ => Err(tr!("未知操作", "Unknown action.")),
     })
     .await
     .map_err(|e| e.to_string())?
@@ -227,8 +272,12 @@ fn focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 fn workspace_list(
     window: tauri::WebviewWindow,
     spaces: State<Registry>,
+    orca_roots: Option<HashMap<String, PathBuf>>,
 ) -> Result<Vec<workspaces::WorkspaceInfo>> {
-    let info = spaces.lock().unwrap().list(window.label())?;
+    let info = spaces
+        .lock()
+        .unwrap()
+        .list(window.label(), orca_roots.as_ref())?;
     if let Some(current) = info.iter().find(|entry| entry.current) {
         let _ = window.set_title(&format!("{} — Code Launcher", current.name));
     }
@@ -457,6 +506,8 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
         save,
         preview,
         inspect,
+        orca_projects,
+        orca_services,
         scripts,
         sdk_defaults,
         save_defaults,
