@@ -6,6 +6,7 @@ import type { Item } from './ui'
 import './workspaces.css'
 
 export type Space = {
+  home: string
   id: string
   name: string
   current: boolean

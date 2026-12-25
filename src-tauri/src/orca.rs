@@ -1,5 +1,5 @@
 use crate::{
-    config::{entry_words, expand, Result, Service},
+    config::{entry_words, expand, Result, Service, Worktree},
     discover, idea,
 };
 use serde::Serialize;
@@ -7,17 +7,37 @@ use std::{
     collections::{hash_map::DefaultHasher, HashSet},
     fs,
     hash::{Hash, Hasher},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
+
+// Ownership must also work when the worktree is already gone.
+fn normalized(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                result.pop();
+            }
+            Component::CurDir => {}
+            _ => result.push(part),
+        }
+    }
+    result
+}
+
+pub fn working_directory(cwd: &str) -> PathBuf {
+    normalized(&expand(cwd))
+}
 
 // Legacy manual imports have UUIDs. Match the selected workspace directory
 // by path components so a sibling such as "Orca-old" remains independent.
 pub fn is_service(id: &str, cwd: &str, root: Option<&Path>) -> bool {
     id.starts_with("orca-")
         || root.is_some_and(|dir| {
+            let dir = normalized(dir);
             dir.is_absolute()
                 && dir.parent().is_some()
-                && expand(cwd)
+                && working_directory(cwd)
                     .strip_prefix(dir)
                     .is_ok_and(|rest| !rest.as_os_str().is_empty())
         })
@@ -30,6 +50,27 @@ pub struct Project {
     pub home_path: Option<PathBuf>,
     pub group: String,
     pub identity: String,
+}
+
+impl Project {
+    pub fn binding(&self) -> Worktree {
+        Worktree {
+            path: self.path.clone(),
+            identity: self.identity.clone(),
+        }
+    }
+}
+
+impl Worktree {
+    pub fn check(&self) -> Result<()> {
+        if project(&self.path, "").is_some_and(|p| p.identity == self.identity) {
+            return Ok(());
+        }
+        Err(tr!(
+            "工作树已移除或替换，请重新识别服务。",
+            "The worktree was removed or replaced. Rescan services."
+        ))
+    }
 }
 
 // Orca puts worktrees under <workspace>/<repository>/<task>. Also accept
@@ -233,14 +274,21 @@ fn remap_paths(text: &str, source: &str, root: &str, syntax: Syntax) -> String {
             continue;
         }
         let escaped = syntax == Syntax::Shell && quote.is_none();
-        let Some(len) = prefix_len(&text[pos..], path, escaped) else {
+        // A copied configuration can mix local macros and absolute paths
+        // from the original checkout. Quote either prefix exactly once.
+        let Some(len) = [root, path]
+            .into_iter()
+            .filter_map(|prefix| {
+                let len = prefix_len(&text[pos..], prefix, escaped)?;
+                let rest = &text[pos + len..];
+                let end = |ch: char| boundary(ch) && !(quote.is_some() && ch.is_whitespace());
+                (rest.is_empty() || rest.starts_with('/') || rest.starts_with(end)).then_some(len)
+            })
+            .max()
+        else {
             continue;
         };
         let end = pos + len;
-        if end != text.len() && !text[end..].starts_with('/') && !text[end..].starts_with(boundary)
-        {
-            continue;
-        }
         output.push_str(&text[start..pos]);
         start = end;
         match (syntax, quote) {
@@ -275,14 +323,19 @@ fn remap_paths(text: &str, source: &str, root: &str, syntax: Syntax) -> String {
 }
 
 fn relocate(s: &mut Service, source: &Path, root: &Path) -> Option<()> {
+    let local_path = |path: &Path| {
+        if path.starts_with(root) {
+            Some(path.to_owned())
+        } else {
+            Some(root.join(path.strip_prefix(source).ok()?))
+        }
+    };
     let old_cwd = expand(&s.cwd);
-    let cwd = project_dir(root, &root.join(old_cwd.strip_prefix(source).ok()?))?;
+    let cwd = project_dir(root, &local_path(&old_cwd)?)?;
     s.cwd = cwd.to_str()?.into();
     if !s.module_dir.is_empty() {
         let old = old_cwd.join(expand(&s.module_dir));
-        s.module_dir = project_dir(root, &root.join(old.strip_prefix(source).ok()?))?
-            .to_str()?
-            .into();
+        s.module_dir = project_dir(root, &local_path(&old)?)?.to_str()?.into();
     }
     let from = source.to_str()?;
     let to = root.to_str()?;
@@ -295,6 +348,9 @@ fn relocate(s: &mut Service, source: &Path, root: &Path) -> Option<()> {
     s.options = remap_paths(&s.options, from, to, options);
     s.env = remap_paths(&s.env, from, to, Syntax::Plain);
     s.target = match s.kind.as_str() {
+        "node" | "jar" => local_path(&expand(&s.target))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| s.target.clone()),
         "shell" | "maven" | "gradle" => remap_paths(&s.target, from, to, Syntax::Shell),
         "python" | "go" => {
             // Match Service::plan, which accepts a single unquoted file path
@@ -308,8 +364,7 @@ fn relocate(s: &mut Service, source: &Path, root: &Path) -> Option<()> {
         }
         _ => remap_paths(&s.target, from, to, Syntax::Plain),
     };
-    if let Ok(relative) = expand(&s.runtime).strip_prefix(source) {
-        let local = root.join(relative);
+    if let Some(local) = local_path(&expand(&s.runtime)) {
         s.runtime = if local.exists() {
             local.to_str()?.into()
         } else {
@@ -323,10 +378,7 @@ fn relocate(s: &mut Service, source: &Path, root: &Path) -> Option<()> {
         .lines()
         .filter_map(|file| {
             let original = old_cwd.join(expand(file));
-            let local = root
-                .join(original.strip_prefix(source).ok()?)
-                .canonicalize()
-                .ok()?;
+            let local = local_path(&original)?.canonicalize().ok()?;
             (local.starts_with(root) && local.is_file())
                 .then(|| local.to_string_lossy().into_owned())
         })
@@ -407,6 +459,33 @@ fn ide_key(root: &Path, file: &str, service: &Service) -> String {
     service_id((root, "JetBrains", file, &service.kind, &service.name))
 }
 
+// Keep the field order used by the original Service hash, with a blank
+// per-scan UUID. Adding ownership metadata must not orphan edited variants.
+fn ide_variant_id(key: &str, s: &Service) -> String {
+    service_id((
+        key,
+        "",
+        (
+            &s.name,
+            &s.kind,
+            &s.cwd,
+            &s.module_dir,
+            &s.tool,
+            &s.mode,
+            &s.build_bin,
+        ),
+        (
+            &s.target,
+            &s.runtime,
+            &s.profile,
+            &s.args,
+            &s.options,
+            &s.env,
+            &s.env_file,
+        ),
+    ))
+}
+
 // Count siblings within each checkout. A local copy of a single configuration
 // still takes precedence over its original, even if its arguments changed.
 fn ide_variants(root: &Path, entries: &[discover::Candidate]) -> HashSet<String> {
@@ -424,27 +503,57 @@ fn ide_variants(root: &Path, entries: &[discover::Candidate]) -> HashSet<String>
 // Manual imports keep all scripts and preview metadata, but use the same
 // worktree-local paths and environment files as automatic suggestions.
 pub fn inspect(cwd: &str) -> Result<discover::Scan> {
-    let mut scan = discover::scan_root(cwd)?;
-    if let Some(root) = scan.projects.first() {
-        scan.entries.retain_mut(|item| {
-            item.source != "JetBrains" || relocate(&mut item.service, root, root).is_some()
-        });
+    let root = expand(cwd).canonicalize().map_err(|e| e.to_string())?;
+    let binding = project(&root, "").map(|p| p.binding());
+    let source = main_checkout(&root);
+    let mut scan = inspect_local(cwd, &root, source.as_deref().unwrap_or(&root))?;
+    if let Some(tree) = binding {
+        tree.check()?;
+        for item in &mut scan.entries {
+            item.service.worktree = Some(tree.clone());
+            if item.source == "JetBrains" {
+                item.hint = idea::hint(&item.service);
+            }
+        }
     }
+    Ok(scan)
+}
+
+fn inspect_local(cwd: &str, root: &Path, source: &Path) -> Result<discover::Scan> {
+    let mut scan = discover::scan_root(cwd)?;
+    scan.entries.retain_mut(|item| {
+        item.source != "JetBrains" || relocate(&mut item.service, source, root).is_some()
+    });
     Ok(scan)
 }
 
 pub fn services(cwd: &str, mut saved: Vec<Service>) -> Result<Vec<Detected>> {
     let root = expand(cwd).canonicalize().map_err(|e| e.to_string())?;
-    let scan = inspect(cwd)?;
+    let binding = project(&root, "")
+        .ok_or_else(|| tr!("工作树已移除", "The worktree was removed."))?
+        .binding();
+    let source = main_checkout(&root);
+    let scan = inspect_local(cwd, &root, source.as_deref().unwrap_or(&root))?;
+    // Stale configurations remain manageable by ID, but never suppress
+    // suggestions in a new checkout occupying the same path.
+    // A verified original checkout can itself be in the Orca workspace.
+    let original = source
+        .as_ref()
+        .and_then(|dir| project(dir, ""))
+        .map(|p| p.binding());
+    saved.retain(|s| {
+        s.worktree
+            .as_ref()
+            .is_none_or(|tree| tree == &binding || Some(tree) == original.as_ref())
+    });
     // Compare the same working directories that Service::plan uses, without
     // changing the user's saved spelling of the path.
     for service in &mut saved {
-        if service.cwd.starts_with("~/") || service.cwd == "~" {
-            service.cwd = expand(&service.cwd).to_string_lossy().into_owned();
-        }
+        service.cwd = working_directory(&service.cwd)
+            .to_string_lossy()
+            .into_owned();
     }
     let mut result = Vec::<Detected>::new();
-    let source = main_checkout(&root);
     let inherited = source
         .as_ref()
         .map(|dir| original_ide(&scan, dir, &root))
@@ -466,23 +575,24 @@ pub fn services(cwd: &str, mut saved: Vec<Service>) -> Result<Vec<Detected>> {
             &service.kind,
             &service.name,
         ));
-        service.id = match origin {
+        let previous_id = match origin {
             "Code Launcher" => service_id((&root, origin, &service.id)),
             "JetBrains" => {
                 let key = ide_key(&root, file, &service);
                 if variants.contains(&key) {
-                    // Hash the relocated launch settings, excluding the per-scan UUID.
-                    // XML order can change when JetBrains rewrites workspace.xml.
-                    service.id.clear();
-                    service_id((key, &service))
+                    ide_variant_id(&key, &service)
                 } else {
-                    // Keep the previously assigned ID for unambiguous configurations.
                     service_id((key, 1usize))
                 }
             }
             _ => service_id((&root, origin, &service.kind, &service.target)),
         };
-        if !seen.insert(service.id.clone()) || legacy.remove(old_id.as_str()) {
+        service.id = service_id((&binding.identity, &previous_id));
+        service.worktree = Some(binding.clone());
+        if !seen.insert(service.id.clone())
+            || legacy.remove(old_id.as_str())
+            || legacy.contains(previous_id.as_str())
+        {
             return;
         }
         let matches = |s: &Service| {
@@ -532,6 +642,7 @@ pub fn services(cwd: &str, mut saved: Vec<Service>) -> Result<Vec<Detected>> {
         }
         add(s, &item.source, &root, &item.origin);
     }
+    binding.check()?;
     Ok(result)
 }
 
@@ -620,6 +731,203 @@ mod tests {
         fs::write(git.join("commondir"), "../..\n").unwrap();
         fs::write(git.join("gitdir"), format!("{}/.git\n", task.display())).unwrap();
         (source, task)
+    }
+
+    #[test]
+    fn replacement_does_not_reuse_a_saved_service_or_its_process() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (_, task) = linked(&root);
+        let cwd = task.to_str().unwrap();
+        let file = root.join("services.json");
+        let write_config = |version: &str| {
+            fs::create_dir_all(task.join(".run")).unwrap();
+            fs::write(
+                task.join(".run/web.run.xml"),
+                format!(
+                    r#"<component name="ProjectRunConfigurationManager">
+                <configuration name="Web" type="ShConfigurationType">
+                  <option name="SCRIPT_TEXT" value="echo {version}"/>
+                </configuration></component>"#
+                ),
+            )
+            .unwrap();
+        };
+        write_config("first");
+        let mut old = services(cwd, vec![]).unwrap().remove(0).service;
+        old.target = "exec sleep 15".into();
+        old.env = "VERSION=first".into();
+        Runner::load(file.clone())
+            .unwrap()
+            .save(vec![old.clone()])
+            .unwrap();
+        let runner = Runner::load(file).unwrap();
+        assert!(services(cwd, runner.list()).unwrap().is_empty());
+        runner
+            .check_control(&old.id, old.worktree.as_ref())
+            .unwrap();
+        runner.start(&old.id).unwrap();
+        let ready = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            runner.statuses()[&old.id].pid.is_some()
+        });
+        let result = std::panic::catch_unwind(|| {
+            assert!(ready);
+            fs::rename(&task, root.join("previous")).unwrap();
+            fs::create_dir_all(task.join(".git")).unwrap();
+            write_config("second");
+            let found = services(cwd, runner.list()).unwrap();
+            assert_eq!(found.len(), 1);
+            let new = &found[0].service;
+            assert_ne!(new.id, old.id);
+            assert_eq!(new.target, "echo second");
+            assert!(new.env.is_empty());
+            runner.save(vec![old.clone(), new.clone()]).unwrap();
+            assert!(runner
+                .check_control(&old.id, new.worktree.as_ref())
+                .is_err());
+            assert!(runner
+                .check_control(&old.id, old.worktree.as_ref())
+                .is_err());
+            assert!(runner.check_control(&old.id, None).is_err());
+            runner
+                .check_control(&new.id, new.worktree.as_ref())
+                .unwrap();
+            runner.stop(&new.id);
+            assert_eq!(runner.statuses()[&old.id].phase, "running");
+            runner.start(&new.id).unwrap();
+            runner.wait_stopped(&new.id).unwrap();
+            assert!(runner
+                .lines(&new.id, 0)
+                .iter()
+                .any(|line| line.text == "second"));
+            assert_eq!(runner.running(), [old.id.clone()]);
+            runner.stop(&old.id);
+            runner.wait_stopped(&old.id).unwrap();
+            assert!(runner.start(&old.id).is_err());
+        });
+        runner.shutdown();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
+    fn legacy_bindings_survive_polls_and_persist_only_on_save() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (source, task) = linked(&root);
+        let cwd = task.to_str().unwrap();
+        let file = root.join("services.json");
+        let runner = Runner::load(file.clone()).unwrap();
+        let mut old = Service::new("npm", "Dev", &task, "dev");
+        old.id = service_id((&task, "package.json", &old.kind, &old.target));
+        old.target = "edited".into();
+        old.tool = "npm".into();
+        let manual = Service::new("shell", "Manual", &task.join("api/.."), "true");
+        let template = Service::new("shell", "Template", &source, "echo template");
+        let legacy = vec![old.clone(), manual.clone(), template];
+        runner.save(legacy.clone()).unwrap();
+        let original = fs::read(&file).unwrap();
+        let package = task.join("package.json");
+        let scripts = r#"{"scripts":{"dev":"vite"}}"#;
+        fs::write(&package, scripts).unwrap();
+        let current = project(&task, "").unwrap();
+        let bindings = runner.observe_worktrees(&[project(&source, "").unwrap(), current]);
+        assert_eq!(bindings[&old.id], bindings[&manual.id]);
+        assert_eq!(runner.observe_worktrees(&[]), bindings);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        let found = services(cwd, runner.list()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].service.target, "echo template");
+
+        fs::rename(&task, root.join("previous")).unwrap();
+        fs::create_dir_all(&task).unwrap();
+        fs::write(&package, scripts).unwrap();
+        assert_eq!(
+            runner.observe_worktrees(&[project(&task, "").unwrap()]),
+            bindings
+        );
+        // A save started before observation must not erase the bindings.
+        runner.save(legacy).unwrap();
+        let restored = Runner::load(file).unwrap();
+        assert!(restored.start(&manual.id).is_err());
+        let found = services(cwd, restored.list()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].service.target, "dev");
+        assert_ne!(found[0].service.id, old.id);
+    }
+
+    #[test]
+    fn copied_ide_configs_relocate_absolute_paths_before_deduplication() {
+        let tmp = tempdir().unwrap();
+        let (source, task) = linked(&tmp.path().canonicalize().unwrap());
+        let cwd = task.to_str().unwrap();
+        for dir in [&source, &task] {
+            fs::create_dir_all(dir.join(".run")).unwrap();
+            fs::create_dir_all(dir.join("api")).unwrap();
+            fs::write(dir.join("api/server.js"), "").unwrap();
+            fs::write(dir.join(".run/web.run.xml"), format!(r#"<component name="ProjectRunConfigurationManager">
+              <configuration name="Web" type="NodeJSConfigurationType" path-to-js-file="{0}/api/server.js"
+                 application-parameters="--root=$PROJECT_DIR$ --external=&quot;{0}-other/file&quot;"/>
+              <configuration name="API" type="NodeJSConfigurationType" working-dir="{0}/api"
+                 path-to-js-file="$PROJECT_DIR$/api/server.js" application-parameters="{1}"/>
+            </component>"#, source.display(), if dir == &task {"local"} else {"original"})).unwrap();
+        }
+        let items = services(cwd, vec![]).unwrap();
+        assert_eq!(items.len(), 2);
+        let scan = inspect(cwd).unwrap();
+        for service in items
+            .iter()
+            .map(|d| &d.service)
+            .chain(scan.entries.iter().map(|c| &c.service))
+        {
+            let plan = service.plan(false).unwrap();
+            assert_eq!(plan.argv[1], format!("{cwd}/api/server.js"));
+            if service.name == "Web" {
+                assert_eq!(plan.cwd, task);
+                assert_eq!(plan.argv[2], format!("--root={cwd}"));
+                assert_eq!(
+                    plan.argv[3],
+                    format!("--external={}-other/file", source.display())
+                );
+            } else {
+                assert_eq!(plan.cwd, task.join("api"));
+                assert_eq!(plan.argv[2], "local");
+            }
+        }
+        assert_eq!(scan.entries.len(), 2);
+        assert!(scan
+            .entries
+            .iter()
+            .all(|item| item.hint.text.contains(cwd) && item.service.worktree.is_some()));
+        assert!(items.iter().all(|item| !item.inherited));
+    }
+
+    #[test]
+    fn normalize_before_counting_legacy_services_even_if_directories_are_gone() {
+        let home = expand("~");
+        let root = home.join("Orca");
+        assert!(is_service("uuid", "~/Orca/Repo/A/../B", Some(&root)));
+        assert!(!is_service("uuid", "~/Orca/../Other", Some(&root)));
+        assert!(is_service(
+            "uuid",
+            "~/Elsewhere/../Orca/Repo/A",
+            Some(&root)
+        ));
+    }
+
+    #[test]
+    fn external_scripts_and_quoted_sibling_paths_are_not_under_the_main_checkout() {
+        let tmp = tempdir().unwrap();
+        let (source, task) = linked(&tmp.path().canonicalize().unwrap());
+        let external = format!("{} backup/app.js", source.display());
+        let mut s = Service::new("node", "External", &task, &external);
+        s.args = format!("--config=\"{external}\"");
+        relocate(&mut s, &source, &task).unwrap();
+        let plan = s.plan(false).unwrap();
+        assert_eq!(plan.argv[1], external);
+        assert_eq!(plan.argv[2], format!("--config={external}"));
     }
 
     #[test]
@@ -825,6 +1133,14 @@ mod tests {
             .service
             .env_file
             .contains("private.env"));
+    }
+
+    #[test]
+    fn variant_keys_match_pre_binding_service_files() {
+        let mut service = Service::new("node", "API", Path::new("/orc/dev"), "app.js");
+        service.args = "--port 123".into();
+        // Captured with the original Service schema before adding worktree.
+        assert_eq!(ide_variant_id("key", &service), "orca-2fe39e9345880505");
     }
 
     #[test]

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { inProject, mergeServices, orcaConfig, refreshProjects } from '../src/orcaScan.ts'
+import {
+  bindService,
+  finishScan,
+  inProject,
+  mergeServices,
+  orcaConfig,
+  refreshProjects,
+  rescanProjects,
+} from '../src/orcaScan.ts'
 
 const project = { path: '/orca/Repo/dev', group: 'Repo', identity: 'a' }
 const other = { ...project, path: '/orca/Repo/main', identity: 'b' }
@@ -86,4 +94,110 @@ test('Services and Projects exclude Orca saves and earlier manual imports from t
   ])
   assert.equal(orcaConfig(manual), manual)
   assert.equal(saved.length, 4)
+})
+
+test('a replacement does not adopt the previous running service or its manual overrides', () => {
+  const old = orcaConfig(first, project)
+  const replacement = { ...project, identity: 'new' }
+  const fresh = { ...second, id: 'orca-new' }
+  const state = {
+    projects: [replacement],
+    error: '',
+    scans: new Map([[project.path, { items: [{ service: fresh, source: 'JetBrains', inherited: false }] }]]),
+  }
+  const merged = mergeServices(state, [old], '/orca')
+  assert.deepEqual(merged.byPath.get(project.path), [fresh])
+  assert.deepEqual(merged.orcaSaved, [old])
+  assert.deepEqual([...merged.replaced], [old.id])
+  const running = new Set([old.id])
+  assert.deepEqual(
+    merged.byPath.get(project.path).filter((s) => running.has(s.id)),
+    [],
+  )
+  assert.deepEqual(mergeServices({ ...state, projects: [project] }, [old]).byPath.get(project.path), [
+    old,
+    fresh,
+  ])
+})
+
+test('batch actions use the normalized working directory, including home aliases and root escapes', () => {
+  const a = { ...project, homePath: '~/orca/Repo/dev' }
+  const b = { ...other, homePath: '~/orca/Repo/main' }
+  const moved = { ...first, cwd: project.path + '/../main/./api//' }
+  const alias = { ...second, cwd: '~/orca/Repo/dev/../main' }
+  const outside = { ...first, id: 'outside', cwd: project.path + '/../../../elsewhere' }
+  const state = { projects: [a, b], error: '', scans: new Map() }
+  const merged = mergeServices(state, [moved, alias, outside], '/orca')
+  assert.deepEqual(merged.byPath.get(a.path), [])
+  assert.deepEqual(merged.byPath.get(b.path), [moved, alias])
+  assert.deepEqual(merged.regular, [outside])
+})
+
+test('legacy home-relative imports stay isolated before discovery, after removal and after failed polls', () => {
+  const home = '/Volumes/Home/alice'
+  const tree = { ...project, path: home + project.path, homePath: '~' + project.path }
+  const legacy = { ...first, cwd: tree.homePath + '/api' }
+  const ordinary = { ...second, cwd: '~/orca/../elsewhere' }
+  const start = { error: '', scans: new Map() }
+  const found = refreshProjects(start, [tree])
+  for (const state of [start, found, refreshProjects(found, []), refreshProjects(found, [], 'unavailable')]) {
+    const merged = mergeServices(state, [legacy, ordinary], home + '/orca', home)
+    assert.deepEqual(merged.orcaSaved, [legacy])
+    assert.deepEqual(merged.regular, [ordinary])
+  }
+})
+
+test('a failed project retries behind pending scans without starving slower projects', async () => {
+  const third = { ...other, path: '/orca/Repo/third' }
+  const projects = [project, other, third]
+  let state = refreshProjects({ error: '', scans: new Map() }, projects)
+  const failure = { items: [], error: 'unavailable' }
+  state = finishScan(state, state.queue[0], failure)
+  const slow = state.queue[0]
+  assert.equal(slow.path, other.path)
+  const { promise, resolve } = Promise.withResolvers()
+  const response = promise.then((items) => {
+    state = finishScan(state, slow, { items })
+  })
+  for (let i = 0; i < 4; i++) {
+    state = refreshProjects(
+      state,
+      projects.map((p) => ({ ...p })),
+    )
+    assert.equal(state.queue[0], slow)
+    assert.equal(state.queue.length, 3)
+  }
+  resolve(result.items)
+  await response
+  assert.equal(state.scans.get(other.path).items, result.items)
+  assert.equal(state.queue[0].path, third.path)
+  state = finishScan(state, state.queue[0], { items: [] })
+  assert.equal(state.queue[0].path, project.path)
+  state = finishScan(state, state.queue[0], failure)
+  assert.deepEqual(state.queue, [])
+  assert.equal(refreshProjects(state, projects).queue[0].path, project.path)
+})
+
+test('late scan results are discarded after replacement, removal, disconnection or manual refresh', () => {
+  const initial = refreshProjects({ error: '', scans: new Map() }, [project])
+  const old = initial.queue[0]
+  for (const state of [
+    refreshProjects(initial, [{ ...project, identity: 'new' }]),
+    refreshProjects(initial, []),
+    refreshProjects(initial, [], 'offline'),
+    rescanProjects(initial),
+    refreshProjects(refreshProjects(initial, []), [project]),
+  ]) {
+    assert.notEqual(state.queue[0], old)
+    assert.equal(finishScan(state, old, result), state)
+    assert.equal(state.scans.size, 0)
+  }
+})
+
+test('editing keeps the old identity on replacement, but permits moving to another project', () => {
+  const old = orcaConfig(first, project)
+  const replacement = { ...project, identity: 'replacement' }
+  assert.equal(bindService(old, replacement).worktree.identity, project.identity)
+  assert.equal(bindService({ ...old, cwd: other.path }, other).worktree.identity, other.identity)
+  assert.equal(bindService({ ...old, cwd: '/unrelated' }).worktree, undefined)
 })

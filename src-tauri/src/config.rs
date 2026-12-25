@@ -11,10 +11,18 @@ use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Message>;
 pub type Env = BTreeMap<String, String>;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Hash)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub identity: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Service {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
     pub name: String,
     pub kind: String,
     pub cwd: String,

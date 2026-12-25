@@ -64,7 +64,7 @@ import {
 import { Config, Importer } from './Config'
 import { Services, Tree, Welcome, type View } from './Services'
 import { OrcaOverview, OrcaTree, useOrca } from './Orca'
-import { belongsToOrca, inProject, orcaConfig } from './orcaScan'
+import { belongsToOrca, bindService, inProject, serviceInProject, orcaConfig } from './orcaScan'
 import { Brand, Dialog, Menu, Tool, type Item, type Popup, type ShowMenu } from './ui'
 import { Console } from './Console'
 import mark from './mark.svg'
@@ -176,7 +176,8 @@ function Workspace({
     window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => showNotice(''), 4600)
   }, [])
-  const orca = useOrca(space.id, notify, ready && view === 'orca', data)
+  const orca = useOrca(space, notify, view === 'orca', ready ? data : undefined, setData)
+  const isOrca = (s: Service) => belongsToOrca(s, orca.root, orca.projects, space.home)
   const catalog = view === 'orca' ? orca.orcaSaved : orca.regular
   const visible = view === 'running' ? data : catalog
   const orcaProject = view === 'orca' ? scope : ''
@@ -251,8 +252,8 @@ function Workspace({
   })
   function inScope(s: Service) {
     if (view === 'orca') {
-      if (selectedProject) return inProject(s.cwd, selectedProject)
-      return belongsToOrca(s, orca.root, orca.projects)
+      if (selectedProject) return serviceInProject(s, selectedProject, space.home)
+      return isOrca(s)
     }
     return !scope || (view === 'project' ? s.cwd : s.kind) === scope
   }
@@ -296,14 +297,14 @@ function Workspace({
   function select(s: Service) {
     if (!inScope(s)) {
       setScope('')
-      if (view === 'orca' && !belongsToOrca(s, orca.root, orca.projects)) setView('type')
+      if (view === 'orca' && !isOrca(s)) setView('type')
     }
     choose(s.id)
     store[activeKey] = s.id
   }
   function showConfiguration(s: Service) {
     if (!orcaProject || !inScope(s)) reset()
-    if (belongsToOrca(s, orca.root, orca.projects)) setView('orca')
+    if (isOrca(s)) setView('orca')
     select(s)
   }
   function switchView(v: View) {
@@ -316,10 +317,10 @@ function Workspace({
     }
   }
   function add(cwd = orcaProject) {
-    dialog({ type: 'edit', value: create('spring', cwd) })
+    edit(bindService(create('spring', cwd), selectedProject, space.home))
   }
   function custom() {
-    edit(create('shell', orcaProject))
+    edit(bindService(create('shell', orcaProject), selectedProject, space.home))
   }
   function edit(s: Service) {
     dialog({ type: 'edit', value: s })
@@ -328,8 +329,7 @@ function Workspace({
     dialog({ type: 'remove', items })
   }
   async function persist(next: Service[]) {
-    await request('save', { workspaceId: space.id, configs: next })
-    setData(next)
+    setData(await request<Service[]>('save', { workspaceId: space.id, configs: next }))
   }
   const savingDetected = useRef(false)
   async function run(items: Service[], action: Action, alreadySaved = false) {
@@ -357,7 +357,14 @@ function Workspace({
     if (targets.length === 1 || !current || !targets.includes(current)) select(targets[0])
     if (action !== 'stop') toggleBottom(true)
     const results = await Promise.allSettled(
-      targets.map((s) => request('control', { workspaceId: space.id, id: s.id, action })),
+      targets.map((s) =>
+        request('control', {
+          workspaceId: space.id,
+          id: s.id,
+          action,
+          worktree: selectedProject && inScope(s) ? selectedProject : undefined,
+        }),
+      ),
     )
     const failed = results.find((r) => r.status === 'rejected')
     if (failed?.status === 'rejected') notify(String(failed.reason))
@@ -366,13 +373,14 @@ function Workspace({
   async function commit(items: Service[], start: boolean) {
     const next = [...data]
     const committed = items.map((s) => {
+      const project = orca.projects?.find((p) => inProject(s.cwd, p, space.home))
       const index = next.findIndex((c) => c.id === s.id)
       if (index >= 0) {
-        next[index] = s
-        return s
+        next[index] = bindService(s, project, space.home)
+        return next[index]
       }
-      const inOrca = view === 'orca' || belongsToOrca(s, orca.root, orca.projects)
-      const config = inOrca && !isSample(s) ? orcaConfig(s) : s
+      const inOrca = view === 'orca' || isOrca(s)
+      const config = inOrca && !isSample(s) ? orcaConfig(s, project, space.home) : s
       next.push(config)
       return config
     })
@@ -470,7 +478,8 @@ function Workspace({
         {
           label: t('复制配置…', 'Duplicate Configuration…'),
           icon: <CopyPlus />,
-          run: () => edit({ ...s, id: crypto.randomUUID(), name: s.name + t(' 副本', ' copy') }),
+          run: () =>
+            edit({ ...s, worktree: undefined, id: crypto.randomUUID(), name: s.name + t(' 副本', ' copy') }),
         },
         {
           label: t('在访达中显示', 'Show in Finder'),
@@ -779,6 +788,7 @@ function Workspace({
                     {...shared}
                     rows={rows}
                     detected={orca.detected}
+                    replaced={orca.replaced}
                     edit={edit}
                     reset={orcaProject ? () => selectGroup('') : reset}
                     reveal={reveal}
@@ -893,7 +903,7 @@ function Workspace({
         <Importer
           scan={modal.scan}
           cwd={modal.cwd}
-          existing={data}
+          existing={selectedProject ? data.filter(inScope) : data}
           close={close}
           commit={commit}
           manual={() => add(modal.cwd)}
@@ -931,7 +941,7 @@ function Workspace({
                 className="btn danger"
                 onClick={async () => {
                   try {
-                    await persist(data.filter((s) => !modal.items.includes(s)))
+                    await persist(data.filter((s) => !modal.items.some((item) => item.id === s.id)))
                     if (orca.root) orca.rescan()
                     close()
                     if (orcaProject) selectGroup(orcaProject)

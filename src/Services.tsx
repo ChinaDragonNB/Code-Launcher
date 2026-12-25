@@ -228,6 +228,7 @@ export function Tree({
 export function Services({
   rows,
   detected,
+  replaced,
   edit,
   current,
   states,
@@ -245,6 +246,7 @@ export function Services({
 }: Props &
   Add & {
     detected: ReadonlyMap<string, { source: string; inherited: boolean }>
+    replaced: ReadonlySet<string>
     edit: (s: Service) => void
     scope: string
     reset: () => void
@@ -344,9 +346,12 @@ export function Services({
           const st = states[s.id],
             active = !!st?.active
           const auto = detected.get(s.id)
-          const source = auto && (auto.inherited ? t('原仓库', 'Original') : t('自动识别', 'Detected'))
-          const hint =
-            auto && source + ' · ' + auto.source + '\n' + t('首次运行时保存配置', 'Saved on first run')
+          const source = replaced.has(s.id)
+            ? t('旧工作树', 'Previous worktree')
+            : auto && (auto.inherited ? t('原仓库', 'Original') : t('自动识别', 'Detected'))
+          const hint = auto
+            ? source + ' · ' + auto.source + '\n' + t('首次运行时保存配置', 'Saved on first run')
+            : source
           return (
             <div
               key={s.id}
@@ -373,7 +378,7 @@ export function Services({
               >
                 <Brand kind={s.kind} size={17} />
                 <span className="ellipsis">{s.name}</span>
-                {auto && (
+                {source && (
                   <small className="orca-source" title={hint}>
                     {source}
                   </small>

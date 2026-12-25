@@ -1,12 +1,14 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
 import { ChevronDown, ChevronRight, Folder, FolderOpen, GitBranch, RefreshCw, Search, X } from 'lucide-react'
 import { t } from './locale'
-import { base, homePath, pick, request, type Service, type States } from './model'
+import { base, homePath, pick, request, type Service, type States, type Worktree } from './model'
 import { NewServiceActions, type Add } from './Services'
 import { Brand, SearchBox, StatusDot, Tool } from './ui'
-import { orcaKey } from './Workspaces'
+import { orcaKey, type Space } from './Workspaces'
 import {
   mergeServices,
+  finishScan,
+  rescanProjects,
   refreshProjects,
   type Detected,
   type Discovery,
@@ -16,28 +18,39 @@ import {
 import './orca.css'
 
 export function useOrca(
-  workspaceId: string,
+  { id: workspaceId, home }: Space,
   notify: (message: string) => void,
   active: boolean,
-  saved: Service[],
+  saved: Service[] | undefined,
+  setSaved: Dispatch<SetStateAction<Service[]>>,
 ) {
   const key = orcaKey(workspaceId)
   const [root, setRoot] = useState(() => localStorage.getItem(key) ?? '')
   const [discovery, setDiscovery] = useState<Discovery>({ error: '', scans: new Map() })
   const { projects, error, scans } = discovery
-  const rescan = () => setDiscovery((old) => ({ ...old, scans: new Map() }))
+  const rescan = () => setDiscovery(rescanProjects)
+  const ready = saved !== undefined
 
   useEffect(() => {
-    if (!root) return
+    if (!root || !ready) return
     let cancelled = false
     let pending = false
     async function refresh() {
       if (pending) return
       pending = true
       try {
-        const next = await request<Project[]>('orca_projects', { cwd: root })
+        const { projects, bindings } = await request<{
+          projects: Project[]
+          bindings: Record<string, Worktree>
+        }>('orca_projects', { cwd: root, workspaceId })
         if (cancelled) return
-        setDiscovery((old) => refreshProjects(old, next))
+        if (Object.keys(bindings).length) {
+          setSaved((old) => {
+            if (!old.some((s) => !s.worktree && bindings[s.id])) return old
+            return old.map((s) => (!s.worktree && bindings[s.id] ? { ...s, worktree: bindings[s.id] } : s))
+          })
+        }
+        setDiscovery((old) => refreshProjects(old, projects))
       } catch (e) {
         if (cancelled) return
         setDiscovery((old) => refreshProjects(old, [], String(e)))
@@ -51,20 +64,17 @@ export function useOrca(
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [root])
+  }, [root, ready, workspaceId, setSaved])
 
   // Scan one tree at a time. Never merge an in-flight response into a new
   // workspace, a replacement worktree or a manually refreshed scan.
+  const next = discovery.queue?.[0]
   useEffect(() => {
-    if (!active) return
-    const next = discovery.projects?.find(({ path }) => !discovery.scans.has(path))
-    if (!next) return
+    if (!active || !next) return
     let cancelled = false
     const store = (result: ScanResult) => {
       if (cancelled) return
-      setDiscovery((old) =>
-        old === discovery ? { ...old, scans: new Map(old.scans).set(next.path, result) } : old,
-      )
+      setDiscovery((old) => finishScan(old, next, result))
     }
     request<Detected[]>('orca_services', { cwd: next.path, workspaceId })
       .then((items) => store({ items }))
@@ -72,9 +82,12 @@ export function useOrca(
     return () => {
       cancelled = true
     }
-  }, [active, discovery, workspaceId])
+  }, [active, next, workspaceId])
 
-  const services = useMemo(() => mergeServices(discovery, saved, root), [discovery, saved, root])
+  const services = useMemo(
+    () => mergeServices(discovery, saved ?? [], root, home),
+    [discovery, saved, root, home],
+  )
 
   function change(path: string) {
     if (path === root) return

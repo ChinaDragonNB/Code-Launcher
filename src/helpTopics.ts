@@ -135,8 +135,8 @@ export function helpTopics(): Topic[] {
         ],
       ],
       tip: t(
-        'Orca 服务按工作空间独立管理，不计入「服务」和「项目」。删除工作树后，可在「已保存的 Orca 服务」中管理配置，在「运行中」停止进程。',
-        'Orca services are separate from Services and Projects in each workspace. After removing a worktree, manage its configurations in Saved Orca Services and stop its processes in Running Services.',
+        'Orca 服务按工作空间独立管理，不计入「服务」和「项目」。同一路径下的新工作树不会继承旧配置。可在「已保存的 Orca 服务」中管理旧配置，在「运行中」停止旧进程。',
+        'Orca services are separate from Services and Projects in each workspace. A replacement worktree at the same path starts with its own configurations. Manage older configurations in Saved Orca Services and stop their processes in Running Services.',
       ),
     },
     {

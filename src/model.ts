@@ -19,8 +19,10 @@ export const types = {
 }
 export type Kind = keyof typeof types
 export const kinds = Object.keys(types) as Kind[]
+export type Worktree = { path: string; identity: string }
 export interface Service {
   id: string
+  worktree?: Worktree
   name: string
   kind: Kind
   cwd: string

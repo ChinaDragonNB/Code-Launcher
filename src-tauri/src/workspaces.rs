@@ -25,6 +25,7 @@ struct Entry {
 
 #[derive(Serialize)]
 pub struct WorkspaceInfo {
+    pub home: PathBuf,
     pub id: String,
     pub name: String,
     pub current: bool,
@@ -189,6 +190,7 @@ impl Workspaces {
                     (count, 0, false)
                 };
                 WorkspaceInfo {
+                    home: config::expand("~"),
                     id: e.id.clone(),
                     name: e.name.clone(),
                     current: e.id == current,
