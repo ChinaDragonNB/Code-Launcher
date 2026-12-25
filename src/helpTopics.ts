@@ -1,6 +1,7 @@
 import {
   CirclePlay,
   FolderInput,
+  GitBranch,
   Keyboard,
   KeyRound,
   Layers3,
@@ -103,6 +104,39 @@ export function helpTopics(): Topic[] {
       tip: t(
         '勾选过「不再询问」？从工作空间菜单选择「切换时重新询问」即可恢复提示。',
         'Selected “Don’t ask again”? Choose Ask Before Switching Again in the workspace menu to restore the prompt.',
+      ),
+    },
+    {
+      id: 'orca',
+      icon: GitBranch,
+      label: t('Orca 工作空间', 'Orca Workspace'),
+      title: t('运行 Orca 工作树中的服务', 'Run services in an Orca worktree'),
+      steps: [
+        [
+          t('选择 Orca 工作空间', 'Select an Orca workspace'),
+          t(
+            '点击左侧的分支图标，选择 Orca 工作空间根目录。启动器会列出根目录下以及各仓库目录中的项目，每 5 秒刷新一次。',
+            'Click the branch icon on the left and select the Orca workspace folder. Code Launcher checks for projects directly in that folder and inside each repository folder every 5 seconds.',
+          ),
+        ],
+        [
+          t('查看工作树下的服务', 'Find services under a worktree'),
+          t(
+            'Orca 只读取原仓库的运行配置和工作树根目录的启动入口，不扫描子项目。标有「原仓库」的配置会使用当前分支的工作目录，仍可指向子目录中的程序。',
+            'Orca reads run configurations from the original checkout and launch entries at the worktree root. It skips nested projects. Configurations marked Original run in the worktree and can target a subdirectory.',
+          ),
+        ],
+        [
+          t('编辑或运行', 'Edit or run'),
+          t(
+            '点击铅笔检查配置。启动器会跳过工作树中缺失的环境文件，不会复制文件。点击绿色三角可保存并运行服务。项目配置有变化时，点击 Orca 右侧的「重新识别服务」。',
+            'Click the pencil to review a configuration. Missing environment files are skipped. No files are copied. Click the green triangle to save and run. Use Rescan Services to check for new configurations.',
+          ),
+        ],
+      ],
+      tip: t(
+        'Orca 服务按工作空间独立管理，不计入「服务」和「项目」。删除工作树后，可在「已保存的 Orca 服务」中管理配置，在「运行中」停止进程。',
+        'Orca services are separate from Services and Projects in each workspace. After removing a worktree, manage its configurations in Saved Orca Services and stop its processes in Running Services.',
       ),
     },
     {

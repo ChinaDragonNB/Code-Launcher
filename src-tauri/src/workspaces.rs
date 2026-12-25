@@ -31,6 +31,15 @@ pub struct WorkspaceInfo {
     pub open: bool,
     pub services: Option<usize>,
     pub running: usize,
+    #[serde(rename = "hasRunning")]
+    pub has_running: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ServiceLocation {
+    id: String,
+    cwd: String,
 }
 
 pub enum Destination {
@@ -149,22 +158,35 @@ impl Workspaces {
             .ok_or_else(|| tr!("工作空间未加载", "The workspace has not been loaded."))
     }
 
-    pub fn list(&self, label: &str) -> Result<Vec<WorkspaceInfo>> {
+    pub fn list(
+        &self,
+        label: &str,
+        orca_roots: Option<&HashMap<String, PathBuf>>,
+    ) -> Result<Vec<WorkspaceInfo>> {
         let current = self.current(label)?;
         Ok(self
             .entries
             .iter()
             .map(|e| {
-                let (services, running) = if let Some(runner) = self.runners.get(&e.id) {
-                    let (total, running) = runner.service_counts();
-                    (Some(total), running)
+                let root = orca_roots
+                    .and_then(|roots| roots.get(&e.id))
+                    .map(PathBuf::as_path);
+                let (services, running, has_running) = if let Some(runner) = self.runners.get(&e.id)
+                {
+                    let (total, running, active) = runner.service_counts(root);
+                    (Some(total), running, active)
                 } else {
                     // Count unopened spaces without loading service details or creating runners.
                     let file = self.directory(&e.id).join("services.json");
-                    let count = config::load::<Vec<serde::de::IgnoredAny>>(&file)
+                    let count = config::load::<Vec<ServiceLocation>>(&file)
                         .ok()
-                        .map(|items| items.len());
-                    (count, 0)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter(|s| !crate::orca::is_service(&s.id, &s.cwd, root))
+                                .count()
+                        });
+                    (count, 0, false)
                 };
                 WorkspaceInfo {
                     id: e.id.clone(),
@@ -173,6 +195,7 @@ impl Workspaces {
                     open: self.windows.values().any(|id| id == &e.id),
                     services,
                     running,
+                    has_running,
                 }
             })
             .collect())
@@ -343,13 +366,13 @@ mod tests {
         config::store(&file, &vec![service.clone()]).unwrap();
         let mut ws = Workspaces::load(root.path().into()).unwrap();
         let first = ws.runner("main").unwrap();
-        assert_eq!(ws.list("main").unwrap()[0].name, "Default");
+        assert_eq!(ws.list("main", None).unwrap()[0].name, "Default");
         assert_eq!(first.list(), [service.clone()]);
         assert!(ws.create(" default ").is_err());
         assert!(ws.create("  ").is_err());
         assert!(ws.delete("main", DEFAULT).is_err());
         let qa = ws.create(" QA ").unwrap();
-        assert_eq!(ws.list("main").unwrap()[1].services, Some(0));
+        assert_eq!(ws.list("main", None).unwrap()[1].services, Some(0));
         ws.select("main", &qa, false).unwrap();
         let second = ws.runner("main").unwrap();
         assert!(second.list().is_empty());
@@ -366,7 +389,7 @@ mod tests {
         assert!(ws.rename("main", "DEFAULT").is_err());
         ws.rename("main", "验收").unwrap();
         let mut reloaded = Workspaces::load(root.path().into()).unwrap();
-        let entries = reloaded.list("main").unwrap();
+        let entries = reloaded.list("main", None).unwrap();
         assert_eq!(entries[1].name, "验收");
         assert_eq!(entries[1].services, Some(1));
         assert!(!reloaded.runners.contains_key(&qa));
@@ -384,11 +407,42 @@ mod tests {
         assert_eq!(
             Workspaces::load(root.path().into())
                 .unwrap()
-                .list("main")
+                .list("main", None)
                 .unwrap()
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn workspace_totals_exclude_orca_without_hiding_running_processes_from_deletion_checks() {
+        let root = tempdir().unwrap();
+        let mut ws = Workspaces::load(root.path().into()).unwrap();
+        let qa = ws.create("QA").unwrap();
+        let orca = root.path().join("Orca");
+        let mut marked = Service::new("shell", "branch", root.path(), "sleep 10");
+        marked.id = "orca-previous-folder".into();
+        let imported = Service::new("shell", "old import", &orca.join("repo/task"), "true");
+        let regular = Service::new("shell", "web", &root.path().join("Orca-old"), "true");
+        let configs = vec![marked.clone(), imported, regular];
+        ws.runner("main").unwrap().save(configs.clone()).unwrap();
+        ws.select("main", &qa, false).unwrap();
+        ws.runner("main").unwrap().save(configs).unwrap();
+        let roots = HashMap::from([(qa.clone(), orca)]);
+        let mut reopened = Workspaces::load(root.path().into()).unwrap();
+        let entries = reopened.list("main", Some(&roots)).unwrap();
+        assert_eq!(entries[0].services, Some(2));
+        assert_eq!(entries[1].services, Some(1));
+        assert!(!reopened.runners.contains_key(&qa));
+        reopened.select("main", &qa, false).unwrap();
+        let runner = reopened.runner("main").unwrap();
+        runner.start(&marked.id).unwrap();
+        let entries = reopened.list("main", Some(&roots)).unwrap();
+        assert_eq!((entries[1].services, entries[1].running), (Some(1), 0));
+        assert!(entries[1].has_running);
+        assert!(reopened.delete("main", &qa).is_err());
+        runner.stop(&marked.id);
+        runner.wait_stopped(&marked.id).unwrap();
     }
 
     #[test]
@@ -413,7 +467,7 @@ mod tests {
         assert!(ws.delete(&window, &other).is_err());
         assert!(first.statuses().is_empty());
         assert_eq!(ws.running(), ["Production (1)"]);
-        let entries = ws.list("main").unwrap();
+        let entries = ws.list("main", None).unwrap();
         assert_eq!((entries[0].services, entries[0].running), (Some(1), 0));
         assert_eq!((entries[1].services, entries[1].running), (Some(1), 1));
         ws.unbind(&window);
@@ -442,7 +496,7 @@ mod tests {
         config::store(&file, &vec![service.clone()]).unwrap();
         assert!(ws.delete("main", DEFAULT).is_err());
         let restored = Workspaces::load(root.path().into()).unwrap();
-        assert_eq!(restored.list("main").unwrap().len(), 2);
+        assert_eq!(restored.list("main", None).unwrap().len(), 2);
         assert_eq!(restored.runner("main").unwrap().list(), [service]);
     }
 

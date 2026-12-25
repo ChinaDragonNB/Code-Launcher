@@ -1,0 +1,56 @@
+.orca-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 16px;
+  overflow-wrap: anywhere;
+}
+.orca-group {
+  color: var(--secondary);
+  padding: 7px 9px 4px;
+}
+.orca-welcome {
+  max-width: 100%;
+  padding-inline: 18px;
+}
+.orca-welcome > svg {
+  color: var(--link);
+  margin-bottom: 16px;
+}
+.orca-welcome .row {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.orca-welcome h1,
+.orca-welcome p {
+  max-width: 100%;
+}
+.orca-branch {
+  padding-left: 3px;
+}
+.orca-branch.grouped {
+  padding-left: 16px;
+}
+.orca-branch > .row {
+  gap: 0;
+}
+.orca-branch .list-row.grow {
+  padding-left: 5px;
+}
+.orca-branch .tree-leaf {
+  padding-left: 42px;
+}
+.orca-source {
+  color: var(--link);
+  font-size: 11px;
+  background: var(--tab);
+  border-radius: 4px;
+  padding: 1px 4px;
+  white-space: nowrap;
+}
+@container (max-width: 655px) {
+  .orca-source {
+    display: none;
+  }
+}

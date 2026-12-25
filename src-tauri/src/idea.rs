@@ -522,7 +522,7 @@ fn covered_default(parent: &Service, child: &Service) -> bool {
         && child.options.is_empty()
 }
 
-fn covers_inferred(idea: &Service, inferred: &Service) -> bool {
+pub(crate) fn covers_inferred(idea: &Service, inferred: &Service) -> bool {
     if idea.kind != inferred.kind {
         return false;
     }

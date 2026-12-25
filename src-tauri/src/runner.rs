@@ -140,10 +140,29 @@ impl Runner {
         self.lock().configs.clone()
     }
 
-    pub fn service_counts(&self) -> (usize, usize) {
+    pub fn service_counts(&self, orca_root: Option<&std::path::Path>) -> (usize, usize, bool) {
         let db = self.lock();
-        let active = db.sessions.values().filter(|s| s.status.active).count();
-        (db.configs.len(), active)
+        let mut total = 0;
+        let mut running = 0;
+        for service in &db.configs {
+            if crate::orca::is_service(&service.id, &service.cwd, orca_root) {
+                continue;
+            }
+            total += 1;
+            if db
+                .sessions
+                .get(&service.id)
+                .is_some_and(|s| s.status.active)
+            {
+                running += 1;
+            }
+        }
+        // Workspace deletion must still be blocked by active Orca processes.
+        (
+            total,
+            running,
+            db.sessions.values().any(|s| s.status.active),
+        )
     }
 
     pub fn retire_if_idle(&self, commit: impl FnOnce() -> Result<()>) -> Result<()> {

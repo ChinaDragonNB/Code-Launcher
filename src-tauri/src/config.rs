@@ -11,7 +11,7 @@ use uuid::Uuid;
 pub type Result<T> = std::result::Result<T, Message>;
 pub type Env = BTreeMap<String, String>;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Hash)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Service {
     pub id: String,
@@ -120,6 +120,16 @@ fn variables(input: &str) -> Result<Env> {
 
 fn words(value: &str) -> Result<Vec<String>> {
     shlex::split(value).ok_or_else(|| tr!("参数中的引号没有配对", "Unmatched quote in arguments."))
+}
+
+// Python and Go targets may be a single path with spaces or a list of words.
+pub(crate) fn entry_words(cwd: &Path, target: &str) -> Result<Vec<String>> {
+    let entry = expand(target);
+    if cwd.join(&entry).exists() {
+        Ok(vec![entry.to_string_lossy().into()])
+    } else {
+        words(target)
+    }
 }
 
 pub enum Preparation {
@@ -455,12 +465,7 @@ impl Service {
                 push(&python.to_string_lossy());
                 push("-u");
                 argv.extend(words(opts)?);
-                let entry = expand(target);
-                if cwd.join(&entry).exists() {
-                    argv.push(entry.to_string_lossy().into());
-                } else {
-                    argv.extend(words(target)?);
-                }
+                argv.extend(entry_words(&cwd, target)?);
             }
             "go" => {
                 let bin = if runtime.is_empty() {
@@ -470,12 +475,7 @@ impl Service {
                 };
                 let mut build = vec![bin, "build".into(), "-o".into(), "<可执行文件>".into()];
                 build.extend(words(opts)?);
-                let entry = expand(target);
-                if cwd.join(&entry).exists() {
-                    build.push(entry.to_string_lossy().into());
-                } else {
-                    build.extend(words(target)?);
-                }
+                build.extend(entry_words(&cwd, target)?);
                 preparation = Preparation::Go(build);
                 push("<可执行文件>");
             }

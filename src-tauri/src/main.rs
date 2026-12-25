@@ -6,6 +6,7 @@ mod config;
 mod discover;
 mod idea;
 mod launch;
+mod orca;
 mod platform;
 mod runner;
 mod sdk;
@@ -62,8 +63,28 @@ fn preview(runner: Runner, mut service: Service) -> Result<locale::Message> {
 }
 
 #[tauri::command]
-async fn inspect(cwd: String) -> Result<discover::Scan> {
-    tauri::async_runtime::spawn_blocking(move || discover::scan(&cwd))
+async fn inspect(cwd: String, root_only: Option<bool>) -> Result<discover::Scan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if root_only == Some(true) {
+            orca::inspect(&cwd)
+        } else {
+            discover::scan(&cwd)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn orca_projects(cwd: String) -> Result<Vec<orca::Project>> {
+    tauri::async_runtime::spawn_blocking(move || orca::projects(&cwd))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn orca_services(runner: Runner, cwd: String) -> Result<Vec<orca::Detected>> {
+    tauri::async_runtime::spawn_blocking(move || orca::services(&cwd, runner.list()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -227,8 +248,12 @@ fn focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 fn workspace_list(
     window: tauri::WebviewWindow,
     spaces: State<Registry>,
+    orca_roots: Option<HashMap<String, PathBuf>>,
 ) -> Result<Vec<workspaces::WorkspaceInfo>> {
-    let info = spaces.lock().unwrap().list(window.label())?;
+    let info = spaces
+        .lock()
+        .unwrap()
+        .list(window.label(), orca_roots.as_ref())?;
     if let Some(current) = info.iter().find(|entry| entry.current) {
         let _ = window.set_title(&format!("{} — Code Launcher", current.name));
     }
@@ -457,6 +482,8 @@ fn commands() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
         save,
         preview,
         inspect,
+        orca_projects,
+        orca_services,
         scripts,
         sdk_defaults,
         save_defaults,

@@ -349,6 +349,14 @@ impl Scan {
     }
 }
 pub fn scan(path: &str) -> Result<Scan> {
+    scan_with_depth(path, 4)
+}
+
+pub fn scan_root(path: &str) -> Result<Scan> {
+    scan_with_depth(path, 0)
+}
+
+fn scan_with_depth(path: &str, depth: u8) -> Result<Scan> {
     let mut dir = expand(path);
     if !dir.is_dir() || !dir.is_absolute() {
         return Err(tr!(
@@ -364,7 +372,25 @@ pub fn scan(path: &str) -> Result<Scan> {
     }
     let dir = dir.canonicalize().unwrap_or(dir);
     let mut scan = Scan::default();
-    scan.project(&dir, 4);
+    scan.project(&dir, depth);
+    if depth == 0 {
+        // A root run configuration may name a Maven module even without an
+        // .iml file. Resolve declared builds without discovering child services.
+        let mut modules: Vec<_> = scan
+            .maven_roots
+            .keys()
+            .filter(|path| {
+                **path != dir
+                    && path.join("pom.xml").is_file()
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|resolved| resolved.starts_with(&dir))
+            })
+            .cloned()
+            .collect();
+        modules.sort();
+        scan.builds.extend(modules);
+    }
     crate::idea::import(&mut scan, &dir);
     Ok(scan)
 }
