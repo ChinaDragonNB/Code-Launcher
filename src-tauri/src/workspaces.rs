@@ -162,19 +162,20 @@ impl Workspaces {
     pub fn list(
         &self,
         label: &str,
-        orca_roots: Option<&HashMap<String, PathBuf>>,
+        orca_roots: Option<&HashMap<String, Vec<PathBuf>>>,
     ) -> Result<Vec<WorkspaceInfo>> {
         let current = self.current(label)?;
         Ok(self
             .entries
             .iter()
             .map(|e| {
-                let root = orca_roots
+                let roots = orca_roots
                     .and_then(|roots| roots.get(&e.id))
-                    .map(PathBuf::as_path);
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
                 let (services, running, has_running) = if let Some(runner) = self.runners.get(&e.id)
                 {
-                    let (total, running, active) = runner.service_counts(root);
+                    let (total, running, active) = runner.service_counts(roots);
                     (Some(total), running, active)
                 } else {
                     // Count unopened spaces without loading service details or creating runners.
@@ -184,7 +185,7 @@ impl Workspaces {
                         .map(|items| {
                             items
                                 .iter()
-                                .filter(|s| !crate::orca::is_service(&s.id, &s.cwd, root))
+                                .filter(|s| !crate::orca::is_service(&s.id, &s.cwd, roots))
                                 .count()
                         });
                     (count, 0, false)
@@ -425,15 +426,17 @@ mod tests {
         let mut marked = Service::new("shell", "branch", root.path(), "sleep 10");
         marked.id = "orca-previous-folder".into();
         let imported = Service::new("shell", "old import", &orca.join("repo/task"), "true");
+        let other = root.path().join("Other");
+        let second = Service::new("shell", "other import", &other.join("repo/task"), "true");
         let regular = Service::new("shell", "web", &root.path().join("Orca-old"), "true");
-        let configs = vec![marked.clone(), imported, regular];
+        let configs = vec![marked.clone(), imported, second, regular];
         ws.runner("main").unwrap().save(configs.clone()).unwrap();
         ws.select("main", &qa, false).unwrap();
         ws.runner("main").unwrap().save(configs).unwrap();
-        let roots = HashMap::from([(qa.clone(), orca)]);
+        let roots = HashMap::from([(qa.clone(), vec![orca, other])]);
         let mut reopened = Workspaces::load(root.path().into()).unwrap();
         let entries = reopened.list("main", Some(&roots)).unwrap();
-        assert_eq!(entries[0].services, Some(2));
+        assert_eq!(entries[0].services, Some(3));
         assert_eq!(entries[1].services, Some(1));
         assert!(!reopened.runners.contains_key(&qa));
         reopened.select("main", &qa, false).unwrap();

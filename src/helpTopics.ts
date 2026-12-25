@@ -109,34 +109,34 @@ export function helpTopics(): Topic[] {
     {
       id: 'orca',
       icon: GitBranch,
-      label: t('Orca 工作空间', 'Orca Workspace'),
-      title: t('运行 Orca 工作树中的服务', 'Run services in an Orca worktree'),
+      label: 'Worktree',
+      title: t('运行工作树中的服务', 'Run services in a Git worktree'),
       steps: [
         [
-          t('选择 Orca 工作空间', 'Select an Orca workspace'),
+          t('选择 Worktree 工作空间', 'Select worktree folders'),
           t(
-            '点击左侧的分支图标，选择 Orca 工作空间根目录。启动器会列出根目录下以及各仓库目录中的项目，每 5 秒刷新一次。',
-            'Click the branch icon on the left and select the Orca workspace folder. Code Launcher checks for projects directly in that folder and inside each repository folder every 5 seconds.',
+            '点击左侧的分支图标，选择一个或多个存放工作树的文件夹。点击「+」可继续添加。项目按工作空间名分组，点击组名可折叠或展开。启动器每 5 秒刷新一次项目列表。',
+            'Click the branch icon and select one or more folders containing your worktrees. Click + to add more. Projects are grouped by workspace name. Click a group to collapse or expand it. The list refreshes every 5 seconds.',
           ),
         ],
         [
           t('查看工作树下的服务', 'Find services under a worktree'),
           t(
-            'Orca 只读取原仓库的运行配置和工作树根目录的启动入口，不扫描子项目。标有「原仓库」的配置会使用当前分支的工作目录，仍可指向子目录中的程序。',
-            'Orca reads run configurations from the original checkout and launch entries at the worktree root. It skips nested projects. Configurations marked Original run in the worktree and can target a subdirectory.',
+            '选择工作树，查看已保存的服务、原仓库的运行配置和工作树根目录的启动入口。启动器不扫描子项目。标有「原仓库」的配置会在当前工作树中运行，仍可指向子目录中的程序。',
+            'Select a worktree to see its saved services, run configurations from the original checkout and launch entries at the worktree root. Code Launcher skips nested projects. Configurations marked Original run in the worktree and can target a subdirectory.',
           ),
         ],
         [
           t('编辑或运行', 'Edit or run'),
           t(
-            '点击铅笔检查配置。启动器会跳过工作树中缺失的环境文件，不会复制文件。点击绿色三角可保存并运行服务。项目配置有变化时，点击 Orca 右侧的「重新识别服务」。',
+            '点击铅笔检查配置。启动器会跳过工作树中缺失的环境文件，不会复制文件。点击绿色三角可保存并运行服务。项目配置有变化时，点击 Worktree 右侧的「重新识别服务」。',
             'Click the pencil to review a configuration. Missing environment files are skipped. No files are copied. Click the green triangle to save and run. Use Rescan Services to check for new configurations.',
           ),
         ],
       ],
       tip: t(
-        'Orca 服务按工作空间独立管理，不计入「服务」和「项目」。同一路径下的新工作树不会继承旧配置。可在「已保存的 Orca 服务」中管理旧配置，在「运行中」停止旧进程。',
-        'Orca services are separate from Services and Projects in each workspace. A replacement worktree at the same path starts with its own configurations. Manage older configurations in Saved Orca Services and stop their processes in Running Services.',
+        '在侧栏顶部点击工作空间旁的双向箭头可更换目录，点击「×」可移除。移除后会保留文件和服务配置。已启动的服务会继续运行，可在「运行中」停止。替换同一路径下的工作树后，新工作树不会继承旧配置。',
+        'At the top of the sidebar, click the arrows next to a workspace to change its folder or × to remove it. Removing a folder keeps files and configurations intact. Services continue running until you stop them in Running Services. A replacement worktree at the same path starts with its own configurations.',
       ),
     },
     {

@@ -31,16 +31,18 @@ pub fn working_directory(cwd: &str) -> PathBuf {
 
 // Legacy manual imports have UUIDs. Match the selected workspace directory
 // by path components so a sibling such as "Orca-old" remains independent.
-pub fn is_service(id: &str, cwd: &str, root: Option<&Path>) -> bool {
-    id.starts_with("orca-")
-        || root.is_some_and(|dir| {
-            let dir = normalized(dir);
-            dir.is_absolute()
-                && dir.parent().is_some()
-                && working_directory(cwd)
-                    .strip_prefix(dir)
-                    .is_ok_and(|rest| !rest.as_os_str().is_empty())
-        })
+pub fn is_service(id: &str, cwd: &str, roots: &[PathBuf]) -> bool {
+    if id.starts_with("orca-") {
+        return true;
+    }
+    if roots.is_empty() {
+        return false;
+    }
+    let cwd = working_directory(cwd);
+    roots.iter().any(|dir| {
+        let dir = normalized(dir);
+        dir.is_absolute() && dir.parent().is_some() && cwd != dir && cwd.starts_with(dir)
+    })
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -79,8 +81,8 @@ pub fn projects(cwd: &str) -> Result<Vec<Project>> {
     let root = expand(cwd);
     if !root.is_absolute() || !root.is_dir() {
         return Err(tr!(
-            "找不到 Orca 工作空间，请检查目录。",
-            "Orca workspace not found. Check the selected folder."
+            "找不到 Worktree 工作空间，请检查目录。",
+            "Worktree workspace not found. Check the selected folder."
         ));
     }
     // Match the canonical working directories returned by discover::scan.
@@ -88,8 +90,8 @@ pub fn projects(cwd: &str) -> Result<Vec<Project>> {
     let mut projects = Vec::new();
     let entries = fs::read_dir(&root).map_err(|e| {
         tr!(
-            "无法读取 Orca 工作空间 ({e})",
-            "Could not read the Orca workspace ({e})"
+            "无法读取 Worktree 工作空间 ({e})",
+            "Could not read the Worktree workspace ({e})"
         )
     })?;
     for dir in folders(entries) {
@@ -813,6 +815,79 @@ mod tests {
     }
 
     #[test]
+    fn nested_workspace_poll_binds_the_deepest_tree_and_rejects_its_replacement() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let outer = root.join("A");
+        let inner = outer.join("B");
+        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        let parent = project(&outer, "").unwrap().binding();
+        let child = project(&inner, "").unwrap().binding();
+        let legacy = Service::new("shell", "legacy", &inner.join("src/../api"), "true");
+        let sibling = Service::new("shell", "sibling", &outer.join("B-old"), "true");
+        let mut explicit = Service::new("shell", "parent task", &inner, "true");
+        explicit.worktree = Some(parent.clone());
+        let poll = |runner: &Runner, roots: &[&Path]| {
+            let roots = roots
+                .iter()
+                .map(|p| p.to_str().unwrap().to_owned())
+                .collect();
+            tauri::async_runtime::block_on(crate::orca_projects(runner.clone(), roots))
+        };
+        let runners = [
+            Runner::load(root.join("parent-first.json")).unwrap(),
+            Runner::load(root.join("child-first.json")).unwrap(),
+            Runner::load(root.join("later.json")).unwrap(),
+        ];
+        for runner in &runners {
+            runner
+                .save(vec![legacy.clone(), sibling.clone(), explicit.clone()])
+                .unwrap();
+        }
+        // A folder added after the first poll can refine an unsaved observation.
+        assert_eq!(poll(&runners[2], &[&root]).bindings[&legacy.id], parent);
+        for (i, runner) in runners.iter().enumerate() {
+            let mut roots = [&root, &outer];
+            if i == 1 {
+                roots.reverse();
+            }
+            let result = poll(runner, &[roots[0], roots[1], &root.join("unavailable")]);
+            assert!(result.folders[2].error.is_some());
+            assert_eq!(result.bindings[&legacy.id], child);
+            assert_eq!(result.bindings[&sibling.id], parent);
+            assert!(!result.bindings.contains_key(&explicit.id));
+            runner.check_control(&explicit.id, Some(&parent)).unwrap();
+            runner.check_control(&legacy.id, Some(&child)).unwrap();
+            assert!(runner.check_control(&legacy.id, Some(&parent)).is_err());
+        }
+        fs::rename(&inner, outer.join(".previous")).unwrap();
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        for runner in &runners {
+            assert_eq!(poll(runner, &[&root, &outer]).bindings[&legacy.id], child);
+            assert!(runner.check_control(&legacy.id, None).is_err());
+            assert_eq!(poll(runner, &[&root]).bindings[&legacy.id], child);
+        }
+    }
+
+    #[test]
+    fn clearing_folders_invalidates_a_pending_worktree_poll() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let inner = root.join("B");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        let runner = Runner::load(root.join("services.json")).unwrap();
+        runner
+            .save(vec![Service::new("shell", "legacy", &inner, "true")])
+            .unwrap();
+        let pending = runner.begin_worktree_poll();
+        let projects = projects(root.to_str().unwrap()).unwrap();
+        tauri::async_runtime::block_on(crate::orca_projects(runner.clone(), vec![]));
+        assert!(runner.observe_worktrees(pending, &projects).is_empty());
+        assert!(runner.list()[0].worktree.is_none());
+    }
+
+    #[test]
     fn legacy_bindings_survive_polls_and_persist_only_on_save() {
         let tmp = tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -833,9 +908,11 @@ mod tests {
         let scripts = r#"{"scripts":{"dev":"vite"}}"#;
         fs::write(&package, scripts).unwrap();
         let current = project(&task, "").unwrap();
-        let bindings = runner.observe_worktrees(&[project(&source, "").unwrap(), current]);
+        let observe =
+            |projects: &[Project]| runner.observe_worktrees(runner.begin_worktree_poll(), projects);
+        let bindings = observe(&[project(&source, "").unwrap(), current]);
         assert_eq!(bindings[&old.id], bindings[&manual.id]);
-        assert_eq!(runner.observe_worktrees(&[]), bindings);
+        assert_eq!(observe(&[]), bindings);
         assert_eq!(fs::read(&file).unwrap(), original);
         let found = services(cwd, runner.list()).unwrap();
         assert_eq!(found.len(), 1);
@@ -844,10 +921,7 @@ mod tests {
         fs::rename(&task, root.join("previous")).unwrap();
         fs::create_dir_all(&task).unwrap();
         fs::write(&package, scripts).unwrap();
-        assert_eq!(
-            runner.observe_worktrees(&[project(&task, "").unwrap()]),
-            bindings
-        );
+        assert_eq!(observe(&[project(&task, "").unwrap()]), bindings);
         // A save started before observation must not erase the bindings.
         runner.save(legacy).unwrap();
         let restored = Runner::load(file).unwrap();
@@ -907,14 +981,12 @@ mod tests {
     #[test]
     fn normalize_before_counting_legacy_services_even_if_directories_are_gone() {
         let home = expand("~");
-        let root = home.join("Orca");
-        assert!(is_service("uuid", "~/Orca/Repo/A/../B", Some(&root)));
-        assert!(!is_service("uuid", "~/Orca/../Other", Some(&root)));
-        assert!(is_service(
-            "uuid",
-            "~/Elsewhere/../Orca/Repo/A",
-            Some(&root)
-        ));
+        let roots = [home.join("First"), home.join("Orca")];
+        assert!(is_service("uuid", "~/Orca/Repo/A/../B", &roots));
+        assert!(!is_service("uuid", "~/Orca/../Other", &roots));
+        assert!(is_service("uuid", "~/Elsewhere/../Orca/Repo/A", &roots));
+        assert!(is_service("uuid", "~/First/task", &roots));
+        assert!(!is_service("uuid", "~/First", &roots));
     }
 
     #[test]

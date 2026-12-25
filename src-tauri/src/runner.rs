@@ -324,6 +324,7 @@ struct Inner {
     // Bind pre-integration imports on first sight, without writing the
     // configuration file in the background. Persist on the next user save.
     observed: HashMap<String, Worktree>,
+    worktree_poll: u64,
     sessions: HashMap<String, Session>,
     quitting: bool,
 }
@@ -396,32 +397,65 @@ impl Runner {
         db.configs.iter().map(|c| db.bound(c)).collect()
     }
 
-    pub fn observe_worktrees(
-        &self,
-        projects: &[crate::orca::Project],
-    ) -> HashMap<String, Worktree> {
+    pub fn begin_worktree_poll(&self) -> u64 {
         let mut db = self.lock();
+        db.worktree_poll += 1;
+        db.worktree_poll
+    }
+
+    pub fn observe_worktrees<'a>(
+        &self,
+        poll: u64,
+        projects: impl IntoIterator<Item = &'a crate::orca::Project>,
+    ) -> HashMap<String, Worktree> {
+        // Match the sidebar's preference for the direct parent when two
+        // workspace folders discover the same checkout.
+        let mut by_path = HashMap::new();
+        for project in projects {
+            let owner = by_path.entry(project.path.as_path()).or_insert(project);
+            if !owner.group.is_empty() && project.group.is_empty() {
+                *owner = project;
+            }
+        }
+        let mut db = self.lock();
+        // The user may have changed folders while filesystem reads were pending.
+        if poll != db.worktree_poll {
+            return HashMap::new();
+        }
         let Inner {
             configs, observed, ..
         } = &mut *db;
         for service in configs {
-            if service.worktree.is_some() || observed.contains_key(&service.id) {
+            if service.worktree.is_some() {
                 continue;
             }
             let cwd = crate::orca::working_directory(&service.cwd);
-            if let Some(tree) = projects.iter().find(|p| cwd.starts_with(&p.path)) {
-                observed.insert(service.id.clone(), tree.binding());
+            let Some(tree) = cwd.ancestors().find_map(|path| by_path.get(path)) else {
+                continue;
+            };
+            if let Some(old) = observed.get(&service.id) {
+                // A newly added folder can reveal a more specific checkout.
+                // Never fall back to a parent or adopt a replacement identity.
+                if tree.path == old.path
+                    || !tree.path.starts_with(&old.path)
+                    || by_path
+                        .get(old.path.as_path())
+                        .is_none_or(|p| p.identity != old.identity)
+                {
+                    continue;
+                }
             }
+            observed.insert(service.id.clone(), tree.binding());
         }
         observed.clone()
     }
 
-    pub fn service_counts(&self, orca_root: Option<&std::path::Path>) -> (usize, usize, bool) {
+    pub fn service_counts(&self, orca_roots: &[PathBuf]) -> (usize, usize, bool) {
         let db = self.lock();
         let mut total = 0;
         let mut running = 0;
         for service in &db.configs {
-            if crate::orca::is_service(&service.id, &service.cwd, orca_root) {
+            if crate::orca::is_service(&service.id, &service.cwd, orca_roots) {
                 continue;
             }
             total += 1;

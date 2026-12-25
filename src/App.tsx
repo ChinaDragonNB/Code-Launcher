@@ -64,7 +64,7 @@ import {
 import { Config, Importer } from './Config'
 import { Services, Tree, Welcome, type View } from './Services'
 import { OrcaOverview, OrcaTree, useOrca } from './Orca'
-import { belongsToOrca, bindService, inProject, serviceInProject, orcaConfig } from './orcaScan'
+import { belongsToOrca, bindService, closestProject, serviceProject, orcaConfig } from './orcaScan'
 import { Brand, Dialog, Menu, Tool, type Item, type Popup, type ShowMenu } from './ui'
 import { Console } from './Console'
 import mark from './mark.svg'
@@ -177,8 +177,8 @@ function Workspace({
     toastTimer.current = window.setTimeout(() => showNotice(''), 4600)
   }, [])
   const orca = useOrca(space, notify, view === 'orca', ready ? data : undefined, setData)
-  const isOrca = (s: Service) => belongsToOrca(s, orca.root, orca.projects, space.home)
-  const catalog = view === 'orca' ? orca.orcaSaved : orca.regular
+  const isOrca = (s: Service) => belongsToOrca(s, orca.roots, orca.projects, space.home)
+  const catalog = view === 'orca' ? orca.workspaceServices : orca.regular
   const visible = view === 'running' ? data : catalog
   const orcaProject = view === 'orca' ? scope : ''
   const selectedProject = orca.projects?.find((p) => p.path === orcaProject)
@@ -244,20 +244,19 @@ function Workspace({
   const memory =
     totals.rss >= 1048576 ? format(totals.rss / 1048576) + ' GB' : format(totals.rss / 1024) + ' MB'
 
-  const filtered = visible.filter((s) => {
+  function matchesQuery(s: Service) {
     const st = states[s.id]
     const q = query.trim().replace(/^:/, '')
     const port = st && [...st.ports, ...st.udp].some((p) => String(p).includes(q))
     return (matches(s, query) || port) && (view !== 'running' || running(s, states))
-  })
+  }
   function inScope(s: Service) {
-    if (view === 'orca') {
-      if (selectedProject) return serviceInProject(s, selectedProject, space.home)
-      return isOrca(s)
-    }
+    if (view === 'orca')
+      return !!selectedProject && serviceProject(s, orca.projects, space.home) === selectedProject
     return !scope || (view === 'project' ? s.cwd : s.kind) === scope
   }
-  const rows = orcaProject ? (orca.byPath.get(scope) ?? []) : filtered.filter(inScope)
+  const filtered = view === 'orca' ? [] : visible.filter(matchesQuery)
+  const rows = view === 'orca' ? (orca.byPath.get(scope) ?? []) : filtered.filter(inScope)
   const current = rows.find((s) => s.id === chosen)
   const active = current && running(current, states)
   const stopping = current && states[current.id]?.phase === 'stopping'
@@ -303,8 +302,14 @@ function Workspace({
     store[activeKey] = s.id
   }
   function showConfiguration(s: Service) {
-    if (!orcaProject || !inScope(s)) reset()
-    if (isOrca(s)) setView('orca')
+    if (isOrca(s)) {
+      const project = serviceProject(s, orca.projects, space.home)
+      setView('orca')
+      filter('')
+      selectOrca(project?.path ?? '', s)
+      return
+    }
+    reset()
     select(s)
   }
   function switchView(v: View) {
@@ -354,7 +359,7 @@ function Workspace({
         savingDetected.current = false
       }
     }
-    if (targets.length === 1 || !current || !targets.includes(current)) select(targets[0])
+    if (!alreadySaved && (targets.length === 1 || !current || !targets.includes(current))) select(targets[0])
     if (action !== 'stop') toggleBottom(true)
     const results = await Promise.allSettled(
       targets.map((s) =>
@@ -373,19 +378,18 @@ function Workspace({
   async function commit(items: Service[], start: boolean) {
     const next = [...data]
     const committed = items.map((s) => {
-      const project = orca.projects?.find((p) => inProject(s.cwd, p, space.home))
+      const project = closestProject(s.cwd, orca.projects, space.home)
       const index = next.findIndex((c) => c.id === s.id)
       if (index >= 0) {
         next[index] = bindService(s, project, space.home)
         return next[index]
       }
-      const inOrca = view === 'orca' || isOrca(s)
-      const config = inOrca && !isSample(s) ? orcaConfig(s, project, space.home) : s
+      const config = isOrca(s) && !isSample(s) ? orcaConfig(s, project, space.home) : s
       next.push(config)
       return config
     })
     await persist(next)
-    if (orca.root) orca.rescan()
+    if (orca.roots.length) orca.rescan()
     close()
     showConfiguration(committed[0])
     toggleBottom(true)
@@ -424,6 +428,7 @@ function Workspace({
     request('reveal', { workspaceId: space.id, id: s.id, port: port ?? null }).catch((e) => notify(String(e)))
   }
   function focusSearch() {
+    if (view === 'orca') return
     toggleSide(true)
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.tree-search input')?.focus())
   }
@@ -684,15 +689,11 @@ function Workspace({
           <EllipsisVertical />
         </Tool>
         <div className="divider" />
-        <Tool
-          title={
-            view === 'orca' ? t('搜索项目  ⌘F', 'Find Project  ⌘F') : t('搜索服务  ⌘F', 'Find Service  ⌘F')
-          }
-          disabled={view === 'orca' && !orca.root}
-          onClick={focusSearch}
-        >
-          <Search />
-        </Tool>
+        {view !== 'orca' && (
+          <Tool title={t('搜索服务  ⌘F', 'Find Service  ⌘F')} onClick={focusSearch}>
+            <Search />
+          </Tool>
+        )}
         <Tool title={t('设置  ⌘,', 'Settings  ⌘,')} onClick={() => dialog({ type: 'settings' })}>
           <Gear />
         </Tool>
@@ -713,11 +714,7 @@ function Workspace({
           >
             <Folder />
           </Tool>
-          <Tool
-            title={t('Orca 工作空间', 'Orca Workspace')}
-            aria-pressed={side && view === 'orca'}
-            onClick={() => switchView('orca')}
-          >
+          <Tool title="Worktree" aria-pressed={side && view === 'orca'} onClick={() => switchView('orca')}>
             <GitBranch />
           </Tool>
           <Tool
@@ -742,14 +739,7 @@ function Workspace({
           <>
             <aside className="island" style={{ width }}>
               {view === 'orca' ? (
-                <OrcaTree
-                  key={orca.root}
-                  orca={orca}
-                  scope={scope}
-                  select={selectOrca}
-                  states={states}
-                  current={current}
-                />
+                <OrcaTree orca={orca} scope={scope} select={selectOrca} states={states} current={current} />
               ) : (
                 <Tree
                   {...shared}
@@ -775,7 +765,11 @@ function Workspace({
             <section className="island grow">
               {ready &&
                 (view === 'orca' ? (
-                  <OrcaOverview {...shared} orca={orca} showProjects={focusSearch} />
+                  <OrcaOverview
+                    {...shared}
+                    orca={orca}
+                    showTree={side ? undefined : () => toggleSide(true)}
+                  />
                 ) : (
                   <Welcome {...shared} sample={sample} />
                 ))}
@@ -866,8 +860,7 @@ function Workspace({
           {totals.running} {t('个运行中', 'running')}
         </button>
         <button onClick={view === 'orca' ? () => selectGroup('') : reset}>
-          {view === 'orca' ? t('已保存', 'Saved') : t('共', 'Total')} {catalog.length}{' '}
-          {t('个服务', catalog.length === 1 ? 'service' : 'services')}
+          {t('共', 'Total')} {catalog.length} {t('个服务', catalog.length === 1 ? 'service' : 'services')}
         </button>
         <div className="divider" />
         <span className="encoding">UTF-8</span>
@@ -942,7 +935,7 @@ function Workspace({
                 onClick={async () => {
                   try {
                     await persist(data.filter((s) => !modal.items.some((item) => item.id === s.id)))
-                    if (orca.root) orca.rescan()
+                    if (orca.roots.length) orca.rescan()
                     close()
                     if (orcaProject) selectGroup(orcaProject)
                     else reset()

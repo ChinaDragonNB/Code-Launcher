@@ -81,20 +81,53 @@ async fn inspect(cwd: String, root_only: Option<bool>) -> Result<discover::Scan>
 }
 
 #[derive(serde::Serialize)]
-struct OrcaProjects {
+struct OrcaFolder {
+    root: String,
     projects: Vec<orca::Project>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<locale::Message>,
+}
+
+#[derive(serde::Serialize)]
+struct OrcaProjects {
+    folders: Vec<OrcaFolder>,
     bindings: HashMap<String, config::Worktree>,
 }
 
 #[tauri::command]
-async fn orca_projects(runner: Runner, cwd: String) -> Result<OrcaProjects> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let projects = orca::projects(&cwd)?;
-        let bindings = runner.observe_worktrees(&projects);
-        Ok(OrcaProjects { projects, bindings })
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn orca_projects(runner: Runner, roots: Vec<String>) -> OrcaProjects {
+    let poll = runner.begin_worktree_poll();
+    if roots.is_empty() {
+        return OrcaProjects {
+            folders: Vec::new(),
+            bindings: HashMap::new(),
+        };
+    }
+    // Discover folders concurrently, but bind legacy services only once the
+    // complete set of possible owners is known, regardless of completion order.
+    let scans: Vec<_> = roots
+        .into_iter()
+        .map(|root| {
+            let cwd = root.clone();
+            let scan = tauri::async_runtime::spawn_blocking(move || orca::projects(&cwd));
+            (root, scan)
+        })
+        .collect();
+    let mut folders = Vec::with_capacity(scans.len());
+    for (root, scan) in scans {
+        let result = scan.await.unwrap_or_else(|e| Err(e.to_string().into()));
+        let (projects, error) = match result {
+            Ok(projects) => (projects, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        folders.push(OrcaFolder {
+            root,
+            projects,
+            error,
+        });
+    }
+    let bindings = runner.observe_worktrees(poll, folders.iter().flat_map(|f| &f.projects));
+    OrcaProjects { folders, bindings }
 }
 
 #[tauri::command]
@@ -276,7 +309,7 @@ fn focus(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 fn workspace_list(
     window: tauri::WebviewWindow,
     spaces: State<Registry>,
-    orca_roots: Option<HashMap<String, PathBuf>>,
+    orca_roots: Option<HashMap<String, Vec<PathBuf>>>,
 ) -> Result<Vec<workspaces::WorkspaceInfo>> {
     let info = spaces
         .lock()
